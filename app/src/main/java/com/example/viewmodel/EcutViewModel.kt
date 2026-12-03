@@ -590,6 +590,12 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     init {
         NotificationScheduler.ensureChannels(application)
         webEngine.restoreSavedJwglxtBase(repository.getLastJwglxtBaseUrl())
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                repository.purgeExpiredTombstones(60)
+            } catch (_: Exception) {
+            }
+        }
 
         // Cold-start AUTO probe runs ONCE per launch (no mid-session listener overriding session switches)
         if (_autoLoginEnabled.value && hasSavedCredentials()) {

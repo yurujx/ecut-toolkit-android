@@ -345,6 +345,15 @@ class EcutRepository(
         dao.softDeleteReminderById(id, System.currentTimeMillis(), getOrCreateDeviceSyncId())
     }
 
+    /**
+     * Purges soft-deleted course & reminder tombstones older than [retentionDays] (default 60 days),
+     * aligned with the cross-platform cloud sync tombstone GC policy.
+     */
+    suspend fun purgeExpiredTombstones(retentionDays: Int = 60): Int {
+        val cutoff = System.currentTimeMillis() - retentionDays.toLong() * 86_400_000L
+        return dao.purgeExpiredCourseTombstones(cutoff) + dao.purgeExpiredReminderTombstones(cutoff)
+    }
+
     suspend fun replaceAllGrades(grades: List<GradeEntity>) {
         dao.deleteAllGrades()
         if (grades.isNotEmpty()) {

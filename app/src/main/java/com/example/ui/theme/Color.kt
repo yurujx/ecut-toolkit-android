@@ -60,65 +60,75 @@ data class MorandiCourseStyle(
 }
 
 val MorandiCoursePalette: List<MorandiCourseStyle> = listOf(
+    // 0. 雾霾蓝
     MorandiCourseStyle(
-        index = 0, label = "雾霭蓝",
-        lightBg = Color(0xFFE3ECFA), lightFg = Color(0xFF1E3A6E),
-        darkBg = Color(0xFF1F2D42), darkFg = Color(0xFFBDD4F8),
-        accent = Color(0xFF5A86C8)
+        index = 0, label = "雾霾蓝",
+        lightBg = Color(0xFFDCE7F2), lightFg = Color(0xFF294866),
+        darkBg = Color(0xFF223347), darkFg = Color(0xFFB6D1EB),
+        accent = Color(0xFF5B7FA6)
     ),
+    // 1. 枯玫瑰
     MorandiCourseStyle(
-        index = 1, label = "豆沙绿",
-        lightBg = Color(0xFFE0F0EB), lightFg = Color(0xFF1B4B3F),
-        darkBg = Color(0xFF1D3630), darkFg = Color(0xFFB3DDD0),
-        accent = Color(0xFF4F9A84)
+        index = 1, label = "枯玫瑰",
+        lightBg = Color(0xFFF3DCDE), lightFg = Color(0xFF7A3941),
+        darkBg = Color(0xFF42262A), darkFg = Color(0xFFECB2B8),
+        accent = Color(0xFFB86E77)
     ),
+    // 2. 鼠尾草绿
     MorandiCourseStyle(
-        index = 2, label = "奶杏橘",
-        lightBg = Color(0xFFF9EAD9), lightFg = Color(0xFF6B3E16),
-        darkBg = Color(0xFF3E2D1D), darkFg = Color(0xFFF2CFA8),
-        accent = Color(0xFFC98B52)
+        index = 2, label = "鼠尾草绿",
+        lightBg = Color(0xFFDCEAD9), lightFg = Color(0xFF2D5237),
+        darkBg = Color(0xFF213828), darkFg = Color(0xFFADD9B5),
+        accent = Color(0xFF628E6C)
     ),
+    // 3. 燕麦奶杏
     MorandiCourseStyle(
-        index = 3, label = "烟熏紫",
-        lightBg = Color(0xFFECE5F8), lightFg = Color(0xFF422C6B),
-        darkBg = Color(0xFF2E2540), darkFg = Color(0xFFD5C4F2),
-        accent = Color(0xFF8B6EC0)
+        index = 3, label = "燕麦奶杏",
+        lightBg = Color(0xFFF4E7D4), lightFg = Color(0xFF734B1F),
+        darkBg = Color(0xFF3E301E), darkFg = Color(0xFFEDC998),
+        accent = Color(0xFFB68B56)
     ),
+    // 4. 烟灰香芋
     MorandiCourseStyle(
-        index = 4, label = "干枯玫瑰",
-        lightBg = Color(0xFFF8E3E7), lightFg = Color(0xFF6E2534),
-        darkBg = Color(0xFF3F2329), darkFg = Color(0xFFF1BEC8),
-        accent = Color(0xFFC46A7B)
+        index = 4, label = "烟灰香芋",
+        lightBg = Color(0xFFE7DEF0), lightFg = Color(0xFF4D3968),
+        darkBg = Color(0xFF322840), darkFg = Color(0xFFCFBCE8),
+        accent = Color(0xFF8670A3)
     ),
+    // 5. 海盐薄荷
     MorandiCourseStyle(
-        index = 5, label = "海盐青",
-        lightBg = Color(0xFFDFF0F6), lightFg = Color(0xFF18495B),
-        darkBg = Color(0xFF1B343E), darkFg = Color(0xFFB2DCEB),
-        accent = Color(0xFF4D96B2)
+        index = 5, label = "海盐薄荷",
+        lightBg = Color(0xFFD6EAE7), lightFg = Color(0xFF235652),
+        darkBg = Color(0xFF1D3736), darkFg = Color(0xFF9FDAD4),
+        accent = Color(0xFF538E89)
     ),
+    // 6. 陶土焦糖
     MorandiCourseStyle(
-        index = 6, label = "灰靛蓝",
-        lightBg = Color(0xFFE5E7FA), lightFg = Color(0xFF2A316E),
-        darkBg = Color(0xFF242744), darkFg = Color(0xFFC5C9F7),
-        accent = Color(0xFF6871C4)
+        index = 6, label = "陶土焦糖",
+        lightBg = Color(0xFFF0DFD4), lightFg = Color(0xFF6E3F26),
+        darkBg = Color(0xFF3E2A20), darkFg = Color(0xFFE6B59A),
+        accent = Color(0xFFAF7558)
     ),
+    // 7. 灰梅豆沙
     MorandiCourseStyle(
-        index = 7, label = "苔藓绿",
-        lightBg = Color(0xFFE8F1DF), lightFg = Color(0xFF354F1C),
-        darkBg = Color(0xFF28371E), darkFg = Color(0xFFC8E0B1),
-        accent = Color(0xFF779E54)
+        index = 7, label = "灰梅豆沙",
+        lightBg = Color(0xFFEEDCE6), lightFg = Color(0xFF6C3451),
+        darkBg = Color(0xFF3C2332), darkFg = Color(0xFFE2AFC9),
+        accent = Color(0xFFA66788)
     ),
+    // 8. 抹茶苔绿
     MorandiCourseStyle(
-        index = 8, label = "燕麦黄",
-        lightBg = Color(0xFFF7F0D6), lightFg = Color(0xFF5F4A14),
-        darkBg = Color(0xFF3A321C), darkFg = Color(0xFFEDE0A8),
-        accent = Color(0xFFBD9E49)
+        index = 8, label = "抹茶苔绿",
+        lightBg = Color(0xFFE5ECD6), lightFg = Color(0xFF425622),
+        darkBg = Color(0xFF2C371E), darkFg = Color(0xFFC2D99B),
+        accent = Color(0xFF7E9453)
     ),
+    // 9. 普鲁士灰靛
     MorandiCourseStyle(
-        index = 9, label = "丁香粉",
-        lightBg = Color(0xFFF4E4F2), lightFg = Color(0xFF5D2656),
-        darkBg = Color(0xFF392337), darkFg = Color(0xFFE8C0E3),
-        accent = Color(0xFFB36DAB)
+        index = 9, label = "普鲁士灰靛",
+        lightBg = Color(0xFFDFE3F2), lightFg = Color(0xFF353E6C),
+        darkBg = Color(0xFF262B42), darkFg = Color(0xFFB4BFEB),
+        accent = Color(0xFF6874A8)
     )
 )
 

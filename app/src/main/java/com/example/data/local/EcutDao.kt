@@ -73,6 +73,12 @@ interface EcutDao {
     @Query("UPDATE course_reminders SET deletedAtMillis = :now, updatedAtMillis = :now, updatedByDeviceId = :deviceId WHERE id = :id")
     suspend fun softDeleteReminderById(id: Long, now: Long, deviceId: String)
 
+    @Query("DELETE FROM courses WHERE deletedAtMillis IS NOT NULL AND deletedAtMillis < :cutoffMillis")
+    suspend fun purgeExpiredCourseTombstones(cutoffMillis: Long): Int
+
+    @Query("DELETE FROM course_reminders WHERE deletedAtMillis IS NOT NULL AND deletedAtMillis < :cutoffMillis")
+    suspend fun purgeExpiredReminderTombstones(cutoffMillis: Long): Int
+
     @Query("DELETE FROM course_reminders WHERE id = :id")
     suspend fun deleteReminderById(id: Long)
 
