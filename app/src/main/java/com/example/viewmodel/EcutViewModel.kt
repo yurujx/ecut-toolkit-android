@@ -1,0 +1,2350 @@
+package com.example.viewmodel
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.local.AcademicProgressSnapshot
+import com.example.data.local.CourseEntity
+import com.example.data.local.CourseReminderEntity
+import com.example.data.local.EcutDatabase
+import com.example.data.local.EcutRepository
+import com.example.data.local.EmptyClassroomItem
+import com.example.data.local.EmptyRoomMeta
+import com.example.data.local.EmptyRoomOption
+import com.example.data.local.GrabTargetEntity
+import com.example.data.local.GradeEntity
+import com.example.data.local.GradeNatureCategory
+import com.example.data.local.GradeSortKey
+import com.example.data.local.GradeStats
+import com.example.data.local.LogLevel
+import com.example.data.local.NetworkDetectMode
+import com.example.data.local.NetworkRoute
+import com.example.data.local.PendingScheduleImport
+import com.example.data.local.PingjiaoCourseItem
+import com.example.data.local.SelectableCourseItem
+import com.example.data.local.SelectableTabItem
+import com.example.data.local.SemesterConfig
+import com.example.data.local.SemesterOption
+import com.example.data.local.SessionState
+import com.example.data.local.TerminalLog
+import com.example.data.local.TranscriptPdfState
+import com.example.ui.theme.canonicalCourseKey
+import com.example.util.NetworkAutoDetector
+import com.example.util.NotificationScheduler
+import com.example.util.ScheduleAndExportUtils
+import com.example.util.SecureCredentialStore
+import com.example.webview.JwglxtWebEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+@OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+class EcutViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val database = EcutDatabase.getInstance(application)
+    val repository = EcutRepository(database.ecutDao(), application)
+    private val networkDetector = NetworkAutoDetector(application)
+    private val credentialStore = SecureCredentialStore(application)
+
+    // 1. Network Route, 172 Auto-Probe, Secure Credentials & Live Session State
+    private val _networkDetectMode = MutableStateFlow(repository.getNetworkDetectMode())
+    val networkDetectMode: StateFlow<NetworkDetectMode> = _networkDetectMode.asStateFlow()
+
+    private val _networkRoute = MutableStateFlow(repository.getSavedNetworkRoute())
+    val networkRoute: StateFlow<NetworkRoute> = _networkRoute.asStateFlow()
+
+    private val _networkProbeDetail = MutableStateFlow("正在探测 172.20.130.13 校园内网…")
+    val networkProbeDetail: StateFlow<String> = _networkProbeDetail.asStateFlow()
+
+    private val _isProbingNetwork = MutableStateFlow(false)
+    val isProbingNetwork: StateFlow<Boolean> = _isProbingNetwork.asStateFlow()
+    private var networkProbeJob: Job? = null
+
+    private val _savedCredentials = MutableStateFlow(credentialStore.load())
+    val savedCredentials: StateFlow<SecureCredentialStore.SavedCredentials> = _savedCredentials.asStateFlow()
+
+    private val _autoLoginEnabled = MutableStateFlow(repository.isAutoLoginEnabled())
+    val autoLoginEnabled: StateFlow<Boolean> = _autoLoginEnabled.asStateFlow()
+
+    private val _isAutoLoggingIn = MutableStateFlow(false)
+    val isAutoLoggingIn: StateFlow<Boolean> = _isAutoLoggingIn.asStateFlow()
+
+    private val _studentName = MutableStateFlow(repository.getStudentName())
+    val studentName: StateFlow<String> = _studentName.asStateFlow()
+
+    private val _globalToast = MutableStateFlow<Pair<String, String>?>(null)
+    val globalToast: StateFlow<Pair<String, String>?> = _globalToast.asStateFlow()
+    private var globalToastJob: Job? = null
+
+    private val _isOnLoginPage = MutableStateFlow(true)
+    val isOnLoginPage: StateFlow<Boolean> = _isOnLoginPage.asStateFlow()
+
+    private val _sessionState = MutableStateFlow(SessionState.NOT_LOGGED_IN)
+    val sessionState: StateFlow<SessionState> = _sessionState.asStateFlow()
+
+    private val _isWebViewAttached = MutableStateFlow(false)
+    val isWebViewAttached: StateFlow<Boolean> = _isWebViewAttached.asStateFlow()
+
+    private val _showAuthSheet = MutableStateFlow(false)
+    val showAuthSheet: StateFlow<Boolean> = _showAuthSheet.asStateFlow()
+
+    private val _currentWebUrl = MutableStateFlow(_networkRoute.value.portalUrl)
+    val currentWebUrl: StateFlow<String> = _currentWebUrl.asStateFlow()
+
+    private val _currentWebTitle = MutableStateFlow("东华理工统一身份认证")
+    val currentWebTitle: StateFlow<String> = _currentWebTitle.asStateFlow()
+
+    private val _authBannerText = MutableStateFlow("登录后将自动进入正方教务并同步课表与成绩")
+    val authBannerText: StateFlow<String> = _authBannerText.asStateFlow()
+
+    private val _syncSummaryText = MutableStateFlow("")
+    val syncSummaryText: StateFlow<String> = _syncSummaryText.asStateFlow()
+
+    private val _showConfetti = MutableStateFlow(false)
+    val showConfetti: StateFlow<Boolean> = _showConfetti.asStateFlow()
+
+    private var hasAutoSyncedCurrentLogin = false
+    private var syncedCourseCount = 0
+    private var syncedGradeCount = 0
+    private var suppressAutoLoginThisSession = false
+    private var pendingStartupAutoLogin = false
+    private val autoLoginAttemptedKeys = mutableSetOf<String>()
+    private var autoLoginTimeoutJob: Job? = null
+    private var autoLoginStepJob: Job? = null
+    private var authSheetOpenedForManualBrowse = false
+    private var autoDismissAuthSheetJob: Job? = null
+
+    // 2. Schedule Module State
+    private val initialSem = ScheduleAndExportUtils.getCurrentAcademicSemester()
+    private val _selectedYear = MutableStateFlow(initialSem.first)
+    val selectedYear: StateFlow<Int> = _selectedYear.asStateFlow()
+
+    private val _selectedTerm = MutableStateFlow(initialSem.second)
+    val selectedTerm: StateFlow<Int> = _selectedTerm.asStateFlow()
+
+    private val _semesterConfig = MutableStateFlow(
+        repository.getSemesterConfig(initialSem.first, initialSem.second)
+    )
+    val semesterConfig: StateFlow<SemesterConfig> = _semesterConfig.asStateFlow()
+
+    private val _previewWeek = MutableStateFlow(
+        ScheduleAndExportUtils.getWeekStatus(
+            _semesterConfig.value.firstMonday,
+            _semesterConfig.value.totalWeeks
+        ).week
+    )
+    val previewWeek: StateFlow<Int> = _previewWeek.asStateFlow()
+
+    private val _scheduleViewMode = MutableStateFlow("week")
+    val scheduleViewMode: StateFlow<String> = _scheduleViewMode.asStateFlow()
+
+    private val _selectedDayIndex = MutableStateFlow(todayDayIndex())
+    val selectedDayIndex: StateFlow<Int> = _selectedDayIndex.asStateFlow()
+
+    private val _scheduleFontScale = MutableStateFlow(repository.getScheduleFontScale())
+    val scheduleFontScale: StateFlow<Float> = _scheduleFontScale.asStateFlow()
+
+    private val _scheduleToast = MutableStateFlow<Pair<String, String>?>(null)
+    val scheduleToast: StateFlow<Pair<String, String>?> = _scheduleToast.asStateFlow()
+    private var scheduleToastJob: Job? = null
+
+    private val _preClassNotifyEnabled = MutableStateFlow(repository.isPreClassNotifyEnabled())
+    val preClassNotifyEnabled: StateFlow<Boolean> = _preClassNotifyEnabled.asStateFlow()
+
+    private val _preClassLeadMinutes = MutableStateFlow(repository.getPreClassLeadMinutes())
+    val preClassLeadMinutes: StateFlow<Int> = _preClassLeadMinutes.asStateFlow()
+
+    private val _courseColorOverrides = MutableStateFlow(repository.getCourseColorOverrides())
+    val courseColorOverrides: StateFlow<Map<String, Int>> = _courseColorOverrides.asStateFlow()
+
+    private val _pendingScheduleImport = MutableStateFlow<PendingScheduleImport?>(null)
+    val pendingScheduleImport: StateFlow<PendingScheduleImport?> = _pendingScheduleImport.asStateFlow()
+
+    val currentSemesterCourses: StateFlow<List<CourseEntity>> =
+        combine(_selectedYear, _selectedTerm) { y, t -> y to t }
+            .flatMapLatest { (y, t) -> repository.getCoursesForSemester(y, t) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val allReminders: StateFlow<List<CourseReminderEntity>> = repository.allReminders
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    // 3. Grade & GPA Analysis State (4 independent nature filters: 必 / 限 / 任 / 公)
+    val allGrades: StateFlow<List<GradeEntity>> = repository.allGrades
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _selectedSemKeys = MutableStateFlow<Set<String>>(emptySet())
+    val selectedSemKeys: StateFlow<Set<String>> = _selectedSemKeys.asStateFlow()
+
+    private val _semTouched = MutableStateFlow(false)
+    private val _semExpanded = MutableStateFlow(false)
+    val semExpanded: StateFlow<Boolean> = _semExpanded.asStateFlow()
+
+    private val _selectedGradeNatures = MutableStateFlow(GradeNatureCategory.entries.toSet())
+    val selectedGradeNatures: StateFlow<Set<GradeNatureCategory>> = _selectedGradeNatures.asStateFlow()
+
+    private val _excludeFail = MutableStateFlow(false)
+    val excludeFail: StateFlow<Boolean> = _excludeFail.asStateFlow()
+
+    private val _gradeSearchQuery = MutableStateFlow("")
+    val gradeSearchQuery: StateFlow<String> = _gradeSearchQuery.asStateFlow()
+
+    private val _gradeSortKey = MutableStateFlow<GradeSortKey?>(null)
+    val gradeSortKey: StateFlow<GradeSortKey?> = _gradeSortKey.asStateFlow()
+
+    private val _gradeSortAsc = MutableStateFlow(true)
+    val gradeSortAsc: StateFlow<Boolean> = _gradeSortAsc.asStateFlow()
+
+    private val _expandedGradeId = MutableStateFlow<Long?>(null)
+    val expandedGradeId: StateFlow<Long?> = _expandedGradeId.asStateFlow()
+
+    private val _gradeToast = MutableStateFlow<Pair<String, String>?>(null)
+    val gradeToast: StateFlow<Pair<String, String>?> = _gradeToast.asStateFlow()
+    private var gradeToastJob: Job? = null
+
+    // 4. Course Selection Browser & Monitoring State (ZERO mock data)
+    private val _selectableTabs = MutableStateFlow<List<SelectableTabItem>>(emptyList())
+    val selectableTabs: StateFlow<List<SelectableTabItem>> = _selectableTabs.asStateFlow()
+
+    private val _selectableCourses = MutableStateFlow<List<SelectableCourseItem>>(emptyList())
+    val selectableCourses: StateFlow<List<SelectableCourseItem>> = _selectableCourses.asStateFlow()
+
+    private val _selectableNotice = MutableStateFlow("点击「拉取可选列表」从正方教务加载当前开放课程")
+    val selectableNotice: StateFlow<String> = _selectableNotice.asStateFlow()
+
+    private val _isLoadingSelectable = MutableStateFlow(false)
+    val isLoadingSelectable: StateFlow<Boolean> = _isLoadingSelectable.asStateFlow()
+
+    private val _selectableSearchQuery = MutableStateFlow("")
+    val selectableSearchQuery: StateFlow<String> = _selectableSearchQuery.asStateFlow()
+
+    private val _onlyAvailableFilter = MutableStateFlow(false)
+    val onlyAvailableFilter: StateFlow<Boolean> = _onlyAvailableFilter.asStateFlow()
+
+    private val _hideConflictFilter = MutableStateFlow(false)
+    val hideConflictFilter: StateFlow<Boolean> = _hideConflictFilter.asStateFlow()
+
+    private val _grabberToast = MutableStateFlow<Pair<String, String>?>(null)
+    val grabberToast: StateFlow<Pair<String, String>?> = _grabberToast.asStateFlow()
+    private var grabberToastJob: Job? = null
+
+    val grabTargets: StateFlow<List<GrabTargetEntity>> = repository.allGrabTargets
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _isGrabberRunning = MutableStateFlow(false)
+    val isGrabberRunning: StateFlow<Boolean> = _isGrabberRunning.asStateFlow()
+
+    private val _grabAttempts = MutableStateFlow(0)
+    val grabAttempts: StateFlow<Int> = _grabAttempts.asStateFlow()
+
+    private val _autoRefresh = MutableStateFlow(true)
+    val autoRefresh: StateFlow<Boolean> = _autoRefresh.asStateFlow()
+
+    private val _refreshIntervalSec = MutableStateFlow(10)
+    val refreshIntervalSec: StateFlow<Int> = _refreshIntervalSec.asStateFlow()
+
+    private val _countdownRemainingSec = MutableStateFlow(0)
+    val countdownRemainingSec: StateFlow<Int> = _countdownRemainingSec.asStateFlow()
+
+    private val _countdownTotalSec = MutableStateFlow(0)
+    val countdownTotalSec: StateFlow<Int> = _countdownTotalSec.asStateFlow()
+
+    private val _terminalLogs = MutableStateFlow<List<TerminalLog>>(emptyList())
+    val terminalLogs: StateFlow<List<TerminalLog>> = _terminalLogs.asStateFlow()
+
+    private var grabberJob: Job? = null
+    private var countdownJob: Job? = null
+
+    // 5. Pingjiao Teaching Evaluation State (ZERO mock data)
+    private val _pingjiaoCourses = MutableStateFlow<List<PingjiaoCourseItem>>(emptyList())
+    val pingjiaoCourses: StateFlow<List<PingjiaoCourseItem>> = _pingjiaoCourses.asStateFlow()
+
+    private val _currentPingjiaoIndex = MutableStateFlow(0)
+    val currentPingjiaoIndex: StateFlow<Int> = _currentPingjiaoIndex.asStateFlow()
+
+    private val _pingjiaoStatusMsg = MutableStateFlow("尚未拉取评教列表，请先登录教务后点击「拉取评教列表」")
+    val pingjiaoStatusMsg: StateFlow<String> = _pingjiaoStatusMsg.asStateFlow()
+
+    // 6. Academic Progress (N105515), Official Transcript PDF (N558020), Empty Classrooms (N2155)
+    private val _academicProgress = MutableStateFlow<AcademicProgressSnapshot?>(repository.loadCachedAcademicProgress())
+    val academicProgress: StateFlow<AcademicProgressSnapshot?> = _academicProgress.asStateFlow()
+
+    private val _isLoadingAcademicProgress = MutableStateFlow(false)
+    val isLoadingAcademicProgress: StateFlow<Boolean> = _isLoadingAcademicProgress.asStateFlow()
+
+    private val _academicProgressError = MutableStateFlow<String?>(null)
+    val academicProgressError: StateFlow<String?> = _academicProgressError.asStateFlow()
+
+    private val _transcriptPdfState = MutableStateFlow<TranscriptPdfState>(TranscriptPdfState.Idle)
+    val transcriptPdfState: StateFlow<TranscriptPdfState> = _transcriptPdfState.asStateFlow()
+
+    private val _emptyRoomMeta = MutableStateFlow<EmptyRoomMeta?>(null)
+    val emptyRoomMeta: StateFlow<EmptyRoomMeta?> = _emptyRoomMeta.asStateFlow()
+
+    private val _emptyRoomBuildings = MutableStateFlow<List<EmptyRoomOption>>(emptyList())
+    val emptyRoomBuildings: StateFlow<List<EmptyRoomOption>> = _emptyRoomBuildings.asStateFlow()
+
+    private val _emptyClassrooms = MutableStateFlow<List<EmptyClassroomItem>>(emptyList())
+    val emptyClassrooms: StateFlow<List<EmptyClassroomItem>> = _emptyClassrooms.asStateFlow()
+
+    private val _isLoadingEmptyRooms = MutableStateFlow(false)
+    val isLoadingEmptyRooms: StateFlow<Boolean> = _isLoadingEmptyRooms.asStateFlow()
+
+    private val _emptyRoomError = MutableStateFlow<String?>(null)
+    val emptyRoomError: StateFlow<String?> = _emptyRoomError.asStateFlow()
+
+    private val _emptyRoomCampusId = MutableStateFlow(repository.getLastEmptyRoomCampus())
+    val emptyRoomCampusId: StateFlow<String> = _emptyRoomCampusId.asStateFlow()
+
+    private val _emptyRoomBuildingId = MutableStateFlow("")
+    val emptyRoomBuildingId: StateFlow<String> = _emptyRoomBuildingId.asStateFlow()
+
+    private val _emptyRoomCategoryId = MutableStateFlow("1") // Default 多媒体教室 (ECUT main teaching rooms)
+    val emptyRoomCategoryId: StateFlow<String> = _emptyRoomCategoryId.asStateFlow()
+
+    private val _emptyRoomPreset = MutableStateFlow("now") // now, morning, afternoon, evening, tomorrow, custom
+    val emptyRoomPreset: StateFlow<String> = _emptyRoomPreset.asStateFlow()
+
+    private val _emptyRoomWeek = MutableStateFlow(_previewWeek.value)
+    val emptyRoomWeek: StateFlow<Int> = _emptyRoomWeek.asStateFlow()
+
+    private val _emptyRoomDay = MutableStateFlow(todayDayIndex() + 1)
+    val emptyRoomDay: StateFlow<Int> = _emptyRoomDay.asStateFlow()
+
+    private val _emptyRoomSections = MutableStateFlow(computeCurrentNowSections())
+    val emptyRoomSections: StateFlow<List<Int>> = _emptyRoomSections.asStateFlow()
+
+    private val _emptyRoomMinSeats = MutableStateFlow(0)
+    val emptyRoomMinSeats: StateFlow<Int> = _emptyRoomMinSeats.asStateFlow()
+
+    private val _emptyRoomKeyword = MutableStateFlow("")
+    val emptyRoomKeyword: StateFlow<String> = _emptyRoomKeyword.asStateFlow()
+
+    // Lazy Background WebView Engine
+    val webEngine: JwglxtWebEngine = JwglxtWebEngine(
+        context = application,
+        onPortalStageChanged = { stage, _, info ->
+            _authBannerText.value = info
+            when (stage) {
+                JwglxtWebEngine.PortalStage.LOGIN_PAGE -> {
+                    hasAutoSyncedCurrentLogin = false
+                    _isOnLoginPage.value = true
+                    _sessionState.value = SessionState.NOT_LOGGED_IN
+                }
+                JwglxtWebEngine.PortalStage.ATRUST_CENTER,
+                JwglxtWebEngine.PortalStage.EHALL_READY -> {
+                    _isOnLoginPage.value = false
+                    if (_sessionState.value != SessionState.LIVE_JWGLXT) {
+                        _sessionState.value = SessionState.PORTAL_LOGGED_IN
+                    }
+                }
+                JwglxtWebEngine.PortalStage.JWGLXT_READY -> {
+                    _isOnLoginPage.value = false
+                    _sessionState.value = SessionState.LIVE_JWGLXT
+                }
+                JwglxtWebEngine.PortalStage.IDLE -> Unit
+            }
+        },
+        onJwglxtReady = { baseUrl ->
+            val wasAutoLoggingIn = _isAutoLoggingIn.value
+            stopAutoLoginState()
+            repository.saveLastJwglxtBaseUrl(baseUrl)
+            _sessionState.value = SessionState.LIVE_JWGLXT
+            if (wasAutoLoggingIn) {
+                showGlobalToast("ok", "已自动选网（${_networkRoute.value.shortLabel}）并登录正方教务")
+            }
+            if (!hasAutoSyncedCurrentLogin) {
+                hasAutoSyncedCurrentLogin = true
+                _authBannerText.value = "✅ 已进入正方教务，正在自动拉取课表与全部成绩…"
+                appendLog("已连接正方教务 ($baseUrl)，开始自动同步", LogLevel.SUCCESS)
+                triggerRealSyncAll()
+            }
+            if (_showAuthSheet.value && !authSheetOpenedForManualBrowse) {
+                autoDismissAuthSheetJob?.cancel()
+                autoDismissAuthSheetJob = viewModelScope.launch {
+                    delay(1000L)
+                    if (_showAuthSheet.value && !authSheetOpenedForManualBrowse && _sessionState.value != SessionState.NOT_LOGGED_IN) {
+                        _showAuthSheet.value = false
+                    }
+                }
+            }
+        },
+        onScheduleFetched = { jsonStr, year, term ->
+            viewModelScope.launch {
+                try {
+                    val parsed = repository.parseJwglxtScheduleJson(jsonStr, year, term)
+                    val latestName = repository.getStudentName()
+                    if (latestName.isNotBlank()) _studentName.value = latestName
+                    repository.replaceSemesterCourses(year, term, parsed)
+                    if (parsed.isNotEmpty() && (_selectedYear.value != year || _selectedTerm.value != term)) {
+                        _selectedYear.value = year
+                        _selectedTerm.value = term
+                        val cfg = repository.getSemesterConfig(year, term)
+                        _semesterConfig.value = cfg
+                        _previewWeek.value = ScheduleAndExportUtils.getWeekStatus(cfg.firstMonday, cfg.totalWeeks).week
+                    }
+                    syncedCourseCount = parsed.size
+                    _sessionState.value = SessionState.LIVE_JWGLXT
+                    updateSyncBanner()
+                    if (parsed.isNotEmpty()) {
+                        showScheduleToast("ok", "已同步 ${year}-${year + 1} ${if (term == 1) "上" else "下"}学期 ${parsed.size} 门课")
+                    } else {
+                        showScheduleToast("warn", "该学期教务返回 0 门课程，可在设置中切换学期")
+                    }
+                } catch (e: Exception) {
+                    showScheduleToast("err", "课表解析失败: ${e.message}")
+                }
+            }
+        },
+        onScheduleError = { reason ->
+            _sessionState.value = if (webEngine.detectedJwglxtBase != null) SessionState.PORTAL_LOGGED_IN else SessionState.NOT_LOGGED_IN
+            showScheduleToast("err", reason)
+            _authBannerText.value = reason
+        },
+        onGradesFetched = { jsonStr ->
+            viewModelScope.launch {
+                try {
+                    val parsed = repository.parseJwglxtGradesJson(jsonStr)
+                    val latestName = repository.getStudentName()
+                    if (latestName.isNotBlank()) _studentName.value = latestName
+                    if (parsed.isNotEmpty()) {
+                        repository.replaceAllGrades(parsed)
+                        syncedGradeCount = parsed.size
+                        _sessionState.value = SessionState.LIVE_JWGLXT
+                        updateSyncBanner()
+                        showGradeToast("ok", "已同步全部历史成绩，共 ${parsed.size} 条")
+                        appendLog("已同步 ${parsed.size} 条成绩记录", LogLevel.SUCCESS)
+                    } else {
+                        showGradeToast("warn", "教务系统暂未返回成绩记录")
+                    }
+                } catch (e: Exception) {
+                    showGradeToast("err", "成绩解析失败: ${e.message}")
+                }
+            }
+        },
+        onGradesError = { reason ->
+            showGradeToast("warn", reason)
+            appendLog("成绩同步提示: $reason", LogLevel.WARNING)
+        },
+        onGrabberEvent = { msg, level, code ->
+            appendLog(msg, level, code)
+        },
+        onGrabSuccess = { code, detail ->
+            viewModelScope.launch {
+                repository.updateGrabTargetStatusByCode(code, "SELECTED", grabTargets.value)
+                appendLog("🎉 $detail", LogLevel.SUCCESS, code)
+                showGrabberToast("ok", "选课成功：$code")
+                triggerConfetti()
+            }
+        },
+        onSelectableCoursesFetched = { jsonStr ->
+            _isLoadingSelectable.value = false
+            try {
+                val (tabs, courses, notice) = repository.parseSelectableCoursesJson(jsonStr)
+                _selectableTabs.value = tabs
+                _selectableCourses.value = courses
+                _selectableNotice.value = if (notice.isNotBlank()) {
+                    notice
+                } else {
+                    "已加载 ${courses.size} 门教学班（有余量 ${courses.count { it.canSelect }} 门）"
+                }
+            } catch (e: Exception) {
+                _selectableNotice.value = "选课列表解析失败: ${e.message}"
+            }
+        },
+        onDirectSelectFeedback = { msg, success ->
+            showGrabberToast(if (success) "ok" else "warn", msg, 3200L)
+            appendLog(msg, if (success) LogLevel.SUCCESS else LogLevel.WARNING)
+            if (success && msg.contains("选课") && !msg.contains("退选")) {
+                triggerConfetti()
+            }
+        },
+        onPingjiaoListFetched = { jsonStr ->
+            try {
+                val parsed = repository.parsePingjiaoListJson(jsonStr)
+                _pingjiaoCourses.value = parsed
+                _currentPingjiaoIndex.value = parsed.indexOfFirst { it.isPending }.coerceAtLeast(0)
+                val pending = parsed.count { it.isPending }
+                _pingjiaoStatusMsg.value = if (parsed.isEmpty()) {
+                    "当前暂无待评教课程"
+                } else {
+                    "已同步 ${parsed.size} 门评教课程（$pending 门待评），点选课程即可自动填充"
+                }
+            } catch (e: Exception) {
+                _pingjiaoStatusMsg.value = "评教列表解析失败: ${e.message}"
+            }
+        },
+        onPingjiaoFeedback = { statusMsg, filledCount ->
+            _pingjiaoStatusMsg.value = statusMsg
+            if (filledCount > 0) {
+                val list = _pingjiaoCourses.value.toMutableList()
+                val idx = _currentPingjiaoIndex.value
+                if (idx in list.indices) {
+                    list[idx] = list[idx].copy(status = "已评")
+                    _pingjiaoCourses.value = list
+                }
+            }
+        },
+        onAcademicProgressFetched = { jsonStr ->
+            _isLoadingAcademicProgress.value = false
+            _academicProgressError.value = null
+            try {
+                val snapshot = repository.saveAcademicProgressCache(jsonStr)
+                _academicProgress.value = snapshot
+                showGradeToast("ok", "已同步最新学业进度（${snapshot.nodes.size} 个模块）")
+            } catch (e: Exception) {
+                _academicProgressError.value = "学业进度解析失败: ${e.message}"
+                showGradeToast("err", "学业进度解析失败")
+            }
+        },
+        onAcademicProgressError = { reason ->
+            _isLoadingAcademicProgress.value = false
+            _academicProgressError.value = reason
+            showGradeToast("warn", reason)
+        },
+        onTranscriptPdfReady = { filePath, fileName, isA3 ->
+            _transcriptPdfState.value = TranscriptPdfState.Ready(filePath, fileName, isA3)
+        },
+        onTranscriptPdfError = { reason ->
+            _transcriptPdfState.value = TranscriptPdfState.Error(reason)
+        },
+        onEmptyRoomMetaFetched = { jsonStr ->
+            try {
+                val meta = repository.parseEmptyRoomMetaJson(jsonStr)
+                _emptyRoomMeta.value = meta
+                _emptyRoomBuildings.value = meta.buildings
+                val savedCampus = _emptyRoomCampusId.value
+                val validSaved = savedCampus.isNotBlank() && meta.campuses.any { it.value == savedCampus }
+                val targetCampus = if (validSaved) {
+                    savedCampus
+                } else {
+                    // Default to 广兰校园 ("04") per ECUT main campus preference
+                    meta.campuses.firstOrNull { it.value == "04" || it.label.contains("广兰") }?.value
+                        ?: meta.defaultCampusId.ifBlank { meta.campuses.firstOrNull()?.value ?: "" }
+                }
+                _emptyRoomCampusId.value = targetCampus
+                if (targetCampus.isNotBlank() && targetCampus != meta.defaultCampusId) {
+                    // Sync #xqh_id and building list for target campus before querying
+                    webEngine.changeEmptyClassroomCampus(targetCampus)
+                } else {
+                    queryEmptyClassroomsNow()
+                }
+            } catch (e: Exception) {
+                _isLoadingEmptyRooms.value = false
+                _emptyRoomError.value = "空教室参数解析失败: ${e.message}"
+            }
+        },
+        onEmptyRoomBuildingsUpdated = { jsonStr ->
+            try {
+                val list = repository.parseEmptyRoomBuildingsJson(jsonStr)
+                _emptyRoomBuildings.value = list
+                _emptyRoomBuildingId.value = ""
+                queryEmptyClassroomsNow()
+            } catch (_: Exception) {
+                _emptyRoomBuildings.value = emptyList()
+            }
+        },
+        onEmptyClassroomsFetched = { jsonStr ->
+            _isLoadingEmptyRooms.value = false
+            _emptyRoomError.value = null
+            try {
+                val selectedBldLabel = _emptyRoomBuildings.value
+                    .firstOrNull { it.value == _emptyRoomBuildingId.value }?.label ?: ""
+                val list = repository.parseEmptyClassroomsJson(jsonStr, selectedBldLabel)
+                _emptyClassrooms.value = list
+            } catch (e: Exception) {
+                _emptyRoomError.value = "空教室数据解析失败: ${e.message}"
+            }
+        },
+        onEmptyClassroomsError = { reason ->
+            _isLoadingEmptyRooms.value = false
+            _emptyRoomError.value = reason
+        },
+        onPageUrlChanged = { url, title ->
+            _currentWebUrl.value = url
+            if (title.isNotBlank()) _currentWebTitle.value = title
+        },
+        onLoginPageReady = { url ->
+            handleLoginPageReadyForAutoLogin(url)
+        },
+        onLoginInjectResult = { status, detail, isBackgroundAuto ->
+            handleLoginInjectResult(status, detail, isBackgroundAuto)
+        }
+    )
+
+    init {
+        NotificationScheduler.ensureChannels(application)
+        webEngine.restoreSavedJwglxtBase(repository.getLastJwglxtBaseUrl())
+
+        // Cold-start AUTO probe runs ONCE per launch (no mid-session listener overriding session switches)
+        if (_autoLoginEnabled.value && hasSavedCredentials()) {
+            pendingStartupAutoLogin = true
+        }
+        if (_networkDetectMode.value == NetworkDetectMode.AUTO) {
+            reprobeNetworkNow(silent = true)
+        } else {
+            val forced = if (_networkDetectMode.value == NetworkDetectMode.MANUAL_CAMPUS) {
+                NetworkRoute.CAMPUS_EHALL
+            } else {
+                NetworkRoute.ATRUST_WEBVPN
+            }
+            _networkRoute.value = forced
+            _networkProbeDetail.value = "手动锁定：${forced.label}"
+            if (pendingStartupAutoLogin) {
+                pendingStartupAutoLogin = false
+                maybeStartAutoLoginOnLaunch()
+            }
+        }
+
+        // Keep pre-class alarms in sync whenever current semester courses change
+        viewModelScope.launch {
+            currentSemesterCourses.collect { list ->
+                if (_preClassNotifyEnabled.value && list.isNotEmpty()) {
+                    NotificationScheduler.reschedulePreClassReminders(
+                        context = getApplication(),
+                        courses = list,
+                        config = _semesterConfig.value,
+                        enabled = true,
+                        leadMinutes = _preClassLeadMinutes.value
+                    )
+                }
+            }
+        }
+
+        // Keep custom homework/task alarms in sync whenever reminders change
+        viewModelScope.launch {
+            allReminders.collect { list ->
+                NotificationScheduler.rescheduleCustomReminders(getApplication(), list)
+            }
+        }
+
+        viewModelScope.launch {
+            allGrades.collect { list ->
+                if (!_semTouched.value && list.isNotEmpty()) {
+                    val latestKey = list.maxByOrNull { it.semSort }?.semKey
+                    if (latestKey != null) {
+                        _selectedSemKeys.value = setOf(latestKey)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        networkDetector.unregisterNetworkListener()
+        networkProbeJob?.cancel()
+        autoLoginTimeoutJob?.cancel()
+        autoLoginStepJob?.cancel()
+        autoDismissAuthSheetJob?.cancel()
+        grabberJob?.cancel()
+        countdownJob?.cancel()
+        webEngine.destroy()
+    }
+
+    private fun updateSyncBanner() {
+        val parts = mutableListOf<String>()
+        if (syncedCourseCount > 0) parts.add("课表 $syncedCourseCount 门")
+        if (syncedGradeCount > 0) parts.add("成绩 $syncedGradeCount 条")
+        if (parts.isNotEmpty()) {
+            val summary = "已同步 ${parts.joinToString(" · ")}"
+            _syncSummaryText.value = summary
+            _authBannerText.value = "✅ $summary，可点「完成返回」查看"
+        }
+    }
+
+    private fun todayDayIndex(): Int {
+        val cal = Calendar.getInstance()
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        return if (dow == Calendar.SUNDAY) 6 else dow - 2
+    }
+
+    fun triggerConfetti() {
+        viewModelScope.launch {
+            _showConfetti.value = true
+            delay(3000)
+            _showConfetti.value = false
+        }
+    }
+
+    // --- Network 172 Auto-Detection, Encrypted Credentials & Auth Handlers ---
+    fun setNetworkDetectMode(mode: NetworkDetectMode) {
+        _networkDetectMode.value = mode
+        repository.saveNetworkDetectMode(mode)
+        when (mode) {
+            NetworkDetectMode.AUTO -> reprobeNetworkNow(silent = false)
+            NetworkDetectMode.MANUAL_CAMPUS -> {
+                _networkRoute.value = NetworkRoute.CAMPUS_EHALL
+                repository.saveNetworkRoute(NetworkRoute.CAMPUS_EHALL)
+                _networkProbeDetail.value = "手动锁定：校内直连 (172.20.130.13 / ehall)"
+                _currentWebUrl.value = NetworkRoute.CAMPUS_EHALL.portalUrl
+            }
+            NetworkDetectMode.MANUAL_VPN -> {
+                _networkRoute.value = NetworkRoute.ATRUST_WEBVPN
+                repository.saveNetworkRoute(NetworkRoute.ATRUST_WEBVPN)
+                _networkProbeDetail.value = "手动锁定：校外 aTrust WebVPN"
+                _currentWebUrl.value = NetworkRoute.ATRUST_WEBVPN.portalUrl
+            }
+        }
+    }
+
+    fun reprobeNetworkNow(silent: Boolean = false) {
+        networkProbeJob?.cancel()
+        networkProbeJob = viewModelScope.launch {
+            _isProbingNetwork.value = true
+            if (!silent) {
+                _networkProbeDetail.value = "正在探测 172.20.130.13 校园内网…"
+            }
+            // Small debounce when triggered by ConnectivityManager transitions
+            if (silent) delay(300)
+            val result = networkDetector.probeNetworkRoute()
+            _isProbingNetwork.value = false
+            _networkProbeDetail.value = result.detail
+            if (_networkDetectMode.value == NetworkDetectMode.AUTO) {
+                _networkRoute.value = result.route
+                repository.saveNetworkRoute(result.route)
+                if (!silent) {
+                    showGlobalToast("ok", result.detail)
+                }
+            }
+            if (pendingStartupAutoLogin) {
+                pendingStartupAutoLogin = false
+                maybeStartAutoLoginOnLaunch()
+            }
+        }
+    }
+
+    /**
+     * Session-only quick route switch (e.g. from AuthWebViewSheet strip).
+     * Does NOT overwrite persisted [NetworkDetectMode.AUTO] preference;
+     * persistent mode changes happen strictly via [setNetworkDetectMode] in Settings/Account Hub.
+     */
+    fun switchNetworkRoute(route: NetworkRoute) {
+        _networkRoute.value = route
+        _networkProbeDetail.value = "本次会话已切换：${route.label}"
+        _currentWebUrl.value = route.portalUrl
+    }
+
+    fun hasSavedCredentials(): Boolean {
+        val c = _savedCredentials.value
+        return c.rememberEnabled && c.username.isNotBlank() && c.password.isNotBlank()
+    }
+
+    fun setAutoLoginEnabled(enabled: Boolean, silentIfNoCreds: Boolean = false) {
+        _autoLoginEnabled.value = enabled
+        repository.saveAutoLoginEnabled(enabled)
+        if (enabled) {
+            suppressAutoLoginThisSession = false
+            if (!hasSavedCredentials()) {
+                if (!silentIfNoCreds) {
+                    showGlobalToast("warn", "已开启启动自动登录，请先在登录页勾选「记住密码」")
+                }
+            } else {
+                showGlobalToast("ok", "已开启启动自动选网并登录")
+            }
+        } else {
+            pendingStartupAutoLogin = false
+            stopAutoLoginState()
+            showGlobalToast("ok", "已关闭启动自动登录")
+        }
+    }
+
+    private fun maybeStartAutoLoginOnLaunch() {
+        if (_autoLoginEnabled.value &&
+            !suppressAutoLoginThisSession &&
+            hasSavedCredentials() &&
+            _sessionState.value == SessionState.NOT_LOGGED_IN &&
+            !_isAutoLoggingIn.value
+        ) {
+            startAutoNetworkAndLogin(alreadyProbed = true)
+        }
+    }
+
+    /**
+     * Full automatic network selection + silent background login into ECUT CAS/aTrust -> jwglxt.
+     * Can run automatically on startup (when enabled) or on-demand via "一键自动登录".
+     */
+    fun startAutoNetworkAndLogin(alreadyProbed: Boolean = false) {
+        pendingStartupAutoLogin = false
+        if (!hasSavedCredentials()) {
+            showGlobalToast("warn", "请先输入学号密码并勾选「记住密码」")
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        suppressAutoLoginThisSession = false
+        autoLoginAttemptedKeys.clear()
+        autoLoginStepJob?.cancel()
+        autoLoginTimeoutJob?.cancel()
+        _isAutoLoggingIn.value = true
+        _authBannerText.value = "正在自动选网并静默登录东华理工教务…"
+
+        viewModelScope.launch {
+            if (!alreadyProbed && _networkDetectMode.value == NetworkDetectMode.AUTO) {
+                _isProbingNetwork.value = true
+                val result = networkDetector.probeNetworkRoute()
+                _isProbingNetwork.value = false
+                _networkProbeDetail.value = result.detail
+                if (_networkDetectMode.value == NetworkDetectMode.AUTO) {
+                    _networkRoute.value = result.route
+                    repository.saveNetworkRoute(result.route)
+                }
+            }
+
+            if (!_isAutoLoggingIn.value) return@launch
+            val route = _networkRoute.value
+            _authBannerText.value = "已选定${route.shortLabel}通道，正在自动登录…"
+            _isWebViewAttached.value = true
+            // Wait briefly so Compose mounts the persistent WebView before starting navigation
+            delay(180L)
+            if (!_isAutoLoggingIn.value) return@launch
+            webEngine.loadPortal(route)
+
+            autoLoginTimeoutJob = viewModelScope.launch {
+                delay(28_000L)
+                if (_isAutoLoggingIn.value && _sessionState.value != SessionState.LIVE_JWGLXT) {
+                    stopAutoLoginState()
+                    _authBannerText.value = "自动登录超时，请在下方网页完成登录"
+                    showGlobalToast("warn", "自动登录超时，请点顶部状态栏手动完成登录")
+                }
+            }
+        }
+    }
+
+    private fun handleLoginPageReadyForAutoLogin(url: String) {
+        if (!_isAutoLoggingIn.value || suppressAutoLoginThisSession) return
+        val creds = _savedCredentials.value
+        if (!creds.rememberEnabled || creds.username.isBlank() || creds.password.isBlank()) {
+            stopAutoLoginState()
+            return
+        }
+
+        val originKey = try {
+            val uri = Uri.parse(url)
+            "${uri.host ?: ""}${uri.path ?: ""}".lowercase()
+        } catch (_: Exception) {
+            url.substringBefore("?").lowercase()
+        }
+
+        // Prevent infinite loops / CAS account lockouts: attempt at most once per unique login page host/path
+        if (originKey in autoLoginAttemptedKeys || autoLoginAttemptedKeys.size >= 2) {
+            stopAutoLoginState()
+            _showAuthSheet.value = true
+            _authBannerText.value = "自动登录未通过，请确认账号密码或验证码后手动登录"
+            showGlobalToast("warn", "自动登录未通过，已打开登录页供手动确认", 3600L)
+            return
+        }
+
+        autoLoginAttemptedKeys.add(originKey)
+        autoLoginStepJob?.cancel()
+        autoLoginStepJob = viewModelScope.launch {
+            delay(280L)
+            if (_isAutoLoggingIn.value && !suppressAutoLoginThisSession) {
+                webEngine.injectCredentialsToLoginPage(
+                    username = creds.username,
+                    password = creds.password,
+                    autoSubmit = true,
+                    isBackgroundAuto = true
+                )
+            }
+        }
+    }
+
+    private fun handleLoginInjectResult(status: String, detail: String, isBackgroundAuto: Boolean) {
+        if (detail.isNotBlank()) {
+            _authBannerText.value = detail
+        }
+        when (status) {
+            "captcha" -> {
+                if (isBackgroundAuto || _isAutoLoggingIn.value) {
+                    stopAutoLoginState()
+                    _showAuthSheet.value = true
+                }
+                showGlobalToast("warn", detail.ifBlank { "需要输入图形验证码，请手动完成登录" }, 3800L)
+            }
+            "error" -> {
+                if (isBackgroundAuto || _isAutoLoggingIn.value) {
+                    stopAutoLoginState()
+                    _showAuthSheet.value = true
+                }
+                showGlobalToast("err", detail.ifBlank { "登录校验未通过，请核对学号密码" }, 4000L)
+            }
+            "no_form" -> {
+                if (isBackgroundAuto || _isAutoLoggingIn.value) {
+                    stopAutoLoginState()
+                    _showAuthSheet.value = true
+                }
+                if (!isBackgroundAuto) {
+                    showGlobalToast("warn", detail.ifBlank { "当前页未检测到登录表单" })
+                }
+            }
+            "submitted" -> {
+                if (!isBackgroundAuto) {
+                    _authBannerText.value = detail.ifBlank { "已填入并提交登录，等待教务跳转…" }
+                }
+            }
+            "filled" -> {
+                if (!isBackgroundAuto) {
+                    _authBannerText.value = detail.ifBlank { "已填入账号与密码" }
+                }
+            }
+        }
+    }
+
+    private fun stopAutoLoginState() {
+        _isAutoLoggingIn.value = false
+        autoLoginStepJob?.cancel()
+        autoLoginStepJob = null
+        autoLoginTimeoutJob?.cancel()
+        autoLoginTimeoutJob = null
+    }
+
+    /**
+     * Manual logout: cancels auto-login for current session, clears WebView cookies/storage/cache,
+     * resets live session states, and optionally wipes locally remembered credentials.
+     */
+    fun logoutManual(clearSavedCreds: Boolean = false) {
+        pendingStartupAutoLogin = false
+        suppressAutoLoginThisSession = true
+        stopAutoLoginState()
+        if (_isGrabberRunning.value) {
+            stopGrabber()
+        }
+        if (clearSavedCreds) {
+            credentialStore.clear()
+            _savedCredentials.value = credentialStore.load()
+            _autoLoginEnabled.value = false
+            repository.saveAutoLoginEnabled(false)
+        }
+        hasAutoSyncedCurrentLogin = false
+        syncedCourseCount = 0
+        syncedGradeCount = 0
+        repository.clearLastJwglxtBaseUrl()
+
+        _sessionState.value = SessionState.NOT_LOGGED_IN
+        _isOnLoginPage.value = true
+        _showAuthSheet.value = false
+        _currentWebUrl.value = _networkRoute.value.portalUrl
+        _currentWebTitle.value = "东华理工统一身份认证"
+        _authBannerText.value = "已退出教务登录，随时可重新登录"
+        _syncSummaryText.value = ""
+
+        // Clear live session-bound lists while retaining Room offline schedule & grades
+        _selectableTabs.value = emptyList()
+        _selectableCourses.value = emptyList()
+        _selectableNotice.value = "已退出登录，重新登录后可拉取可选列表"
+        _pingjiaoCourses.value = emptyList()
+        _pingjiaoStatusMsg.value = "已退出登录，请重新登录后拉取评教列表"
+        _emptyRoomMeta.value = null
+        _emptyRoomBuildings.value = emptyList()
+        _emptyClassrooms.value = emptyList()
+        _emptyRoomError.value = null
+        _transcriptPdfState.value = TranscriptPdfState.Idle
+
+        webEngine.logoutAndClearSession {
+            showGlobalToast(
+                "ok",
+                if (clearSavedCreds) "已退出登录并清除记住的密码" else "已退出教务登录（本地课表与成绩已保留）"
+            )
+        }
+    }
+
+    fun saveAndInjectCredentials(
+        username: String,
+        password: String,
+        remember: Boolean,
+        autoSubmit: Boolean = false
+    ) {
+        suppressAutoLoginThisSession = false
+        if (remember) {
+            credentialStore.save(username, password, true)
+        } else {
+            credentialStore.clear()
+            if (_autoLoginEnabled.value) {
+                _autoLoginEnabled.value = false
+                repository.saveAutoLoginEnabled(false)
+            }
+        }
+        _savedCredentials.value = credentialStore.load()
+        if (username.isNotBlank() || password.isNotBlank()) {
+            webEngine.injectCredentialsToLoginPage(
+                username = username.trim(),
+                password = password,
+                autoSubmit = autoSubmit,
+                isBackgroundAuto = false
+            )
+        } else {
+            _authBannerText.value = "请先填写学号和统一认证密码"
+        }
+    }
+
+    fun clearSavedCredentials() {
+        credentialStore.clear()
+        _savedCredentials.value = credentialStore.load()
+        if (_autoLoginEnabled.value) {
+            _autoLoginEnabled.value = false
+            repository.saveAutoLoginEnabled(false)
+        }
+        showGlobalToast("ok", "已清除本地加密保存的学号与密码")
+    }
+
+    fun openAuthWebView(targetUrl: String? = null, manualBrowse: Boolean? = null) {
+        pendingStartupAutoLogin = false
+        stopAutoLoginState()
+        autoDismissAuthSheetJob?.cancel()
+        val isPortalLogin = targetUrl == null ||
+            targetUrl == NetworkRoute.CAMPUS_EHALL.portalUrl ||
+            targetUrl == NetworkRoute.ATRUST_WEBVPN.portalUrl
+        authSheetOpenedForManualBrowse = manualBrowse ?: (!isPortalLogin || _sessionState.value == SessionState.LIVE_JWGLXT)
+        _isWebViewAttached.value = true
+        _showAuthSheet.value = true
+        val url = targetUrl ?: _networkRoute.value.portalUrl
+        webEngine.loadUrl(url)
+    }
+
+    fun enterJwglxtFromAuthSheet() {
+        _isWebViewAttached.value = true
+        _authBannerText.value = "正在通过统一认证单点进入正方教务…"
+        webEngine.enterJwglxtViaSso(_networkRoute.value)
+    }
+
+    fun openSsoShortcut(appId: String, hashSuffix: String = "") {
+        autoDismissAuthSheetJob?.cancel()
+        authSheetOpenedForManualBrowse = true
+        _isWebViewAttached.value = true
+        _showAuthSheet.value = true
+        webEngine.loadSsoApp(_networkRoute.value, appId, hashSuffix)
+    }
+
+    fun closeAuthWebView() {
+        autoDismissAuthSheetJob?.cancel()
+        _showAuthSheet.value = false
+    }
+
+    fun showGlobalToast(type: String, msg: String, durationMs: Long = if (type == "err") 4200L else 2800L) {
+        globalToastJob?.cancel()
+        _globalToast.value = type to msg
+        globalToastJob = viewModelScope.launch {
+            delay(durationMs)
+            _globalToast.value = null
+        }
+    }
+
+    fun dismissGlobalToast() {
+        globalToastJob?.cancel()
+        _globalToast.value = null
+    }
+
+    fun showGrabberToast(type: String, msg: String, durationMs: Long = if (type == "err") 4000L else 2800L) {
+        grabberToastJob?.cancel()
+        _grabberToast.value = type to msg
+        grabberToastJob = viewModelScope.launch {
+            delay(durationMs)
+            _grabberToast.value = null
+        }
+    }
+
+    fun dismissGrabberToast() {
+        grabberToastJob?.cancel()
+        _grabberToast.value = null
+    }
+
+    fun showScheduleToast(type: String, msg: String, durationMs: Long = if (type == "err") 4000L else 2600L) {
+        scheduleToastJob?.cancel()
+        _scheduleToast.value = type to msg
+        scheduleToastJob = viewModelScope.launch {
+            delay(durationMs)
+            _scheduleToast.value = null
+        }
+    }
+
+    fun dismissScheduleToast() {
+        scheduleToastJob?.cancel()
+        _scheduleToast.value = null
+    }
+
+    fun showGradeToast(type: String, msg: String, durationMs: Long = if (type == "err") 4000L else 2600L) {
+        gradeToastJob?.cancel()
+        _gradeToast.value = type to msg
+        gradeToastJob = viewModelScope.launch {
+            delay(durationMs)
+            _gradeToast.value = null
+        }
+    }
+
+    fun dismissGradeToast() {
+        gradeToastJob?.cancel()
+        _gradeToast.value = null
+    }
+
+    fun updateScheduleFontScale(scale: Float) {
+        val clamped = scale.coerceIn(0.85f, 1.35f)
+        _scheduleFontScale.value = clamped
+        repository.saveScheduleFontScale(clamped)
+    }
+
+    fun syncFromJwglxtNow() {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank() || _sessionState.value == SessionState.NOT_LOGGED_IN) {
+            if (_autoLoginEnabled.value && hasSavedCredentials() && !suppressAutoLoginThisSession) {
+                showGlobalToast("ok", "正在自动选网并登录教务以同步数据…")
+                startAutoNetworkAndLogin(alreadyProbed = false)
+                return
+            }
+            showGlobalToast("warn", "请先完成统一认证登录并进入正方教务")
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        triggerRealSyncAll()
+    }
+
+    private fun triggerRealSyncAll() {
+        _isWebViewAttached.value = true
+        _sessionState.value = SessionState.SYNCING
+        val okSchedule = webEngine.fetchScheduleFromJwglxt(_selectedYear.value, _selectedTerm.value, allowAutoDetect = true)
+        val okGrades = webEngine.fetchAllGradesFromJwglxt()
+        if (!okSchedule && !okGrades) {
+            _sessionState.value = SessionState.NOT_LOGGED_IN
+            showGlobalToast("warn", "未检测到正方教务会话，请先登录")
+        }
+    }
+
+    // --- Schedule Module Handlers ---
+    fun selectSemester(year: Int, term: Int, initialWeekOverride: Int? = null, initialDayOverride: Int? = null) {
+        _selectedYear.value = year
+        _selectedTerm.value = term
+        val cfg = repository.getSemesterConfig(year, term)
+        _semesterConfig.value = cfg
+        val wkStatus = ScheduleAndExportUtils.getWeekStatus(cfg.firstMonday, cfg.totalWeeks)
+        val targetWeek = when {
+            initialWeekOverride == null -> wkStatus.week
+            initialWeekOverride < 0 -> cfg.totalWeeks.coerceAtLeast(1)
+            else -> initialWeekOverride.coerceIn(1, cfg.totalWeeks.coerceAtLeast(1))
+        }
+        _previewWeek.value = targetWeek
+        if (initialDayOverride != null) {
+            _selectedDayIndex.value = initialDayOverride.coerceIn(0, 6)
+        }
+        dismissScheduleToast()
+
+        // Automatically fetch from live jwglxt if already authenticated
+        if (_sessionState.value == SessionState.LIVE_JWGLXT && !webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            showScheduleToast("ok", "正在拉取 ${year}-${year + 1} ${if (term == 1) "上" else "下"}学期课表…", 2000L)
+            webEngine.fetchScheduleFromJwglxt(year, term)
+        }
+    }
+
+    fun setCourseColorOverride(canonicalKey: String, colorIndex: Int?) {
+        repository.setCourseColorOverride(canonicalKey, colorIndex)
+        _courseColorOverrides.value = repository.getCourseColorOverrides()
+    }
+
+    /**
+     * Updates first Monday from Material 3 DatePicker UTC midnight millis.
+     * Automatically aligns to the Monday of the chosen week if the user taps Tue–Sun.
+     */
+    fun updateFirstMondayFromPickerMillis(utcMillis: Long) {
+        val utcCal = Calendar.getInstance(java.util.TimeZone.getTimeZone("UTC")).apply {
+            timeInMillis = utcMillis
+        }
+        val localCal = Calendar.getInstance().apply {
+            set(
+                utcCal.get(Calendar.YEAR),
+                utcCal.get(Calendar.MONTH),
+                utcCal.get(Calendar.DAY_OF_MONTH),
+                0, 0, 0
+            )
+            set(Calendar.MILLISECOND, 0)
+        }
+        val dow = localCal.get(Calendar.DAY_OF_WEEK)
+        var aligned = false
+        if (dow != Calendar.MONDAY) {
+            val offsetToMon = if (dow == Calendar.SUNDAY) -6 else (Calendar.MONDAY - dow)
+            localCal.add(Calendar.DAY_OF_MONTH, offsetToMon)
+            aligned = true
+        }
+        val formatted = String.format(
+            Locale.US,
+            "%04d-%02d-%02d",
+            localCal.get(Calendar.YEAR),
+            localCal.get(Calendar.MONTH) + 1,
+            localCal.get(Calendar.DAY_OF_MONTH)
+        )
+        val updated = _semesterConfig.value.copy(firstMonday = formatted)
+        _semesterConfig.value = updated
+        repository.saveSemesterConfig(updated)
+        val wkStatus = ScheduleAndExportUtils.getWeekStatus(updated.firstMonday, updated.totalWeeks)
+        _previewWeek.value = wkStatus.week
+        if (aligned) {
+            showScheduleToast("ok", "已自动对齐至所在周周一 ($formatted)")
+        } else {
+            showScheduleToast("ok", "已设置首周周一为 $formatted")
+        }
+    }
+
+    fun updateFirstMonday(dateStr: String) {
+        if (!dateStr.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$"))) {
+            showScheduleToast("warn", "日期格式需为 YYYY-MM-DD")
+            return
+        }
+        val cal = ScheduleAndExportUtils.parseLocalDate(dateStr)
+        if (cal.get(Calendar.DAY_OF_WEEK) != Calendar.MONDAY) {
+            showScheduleToast("warn", "所选日期不是周一，请确认首周周一日期")
+        } else {
+            dismissScheduleToast()
+        }
+        val updated = _semesterConfig.value.copy(firstMonday = dateStr)
+        _semesterConfig.value = updated
+        repository.saveSemesterConfig(updated)
+    }
+
+    fun updateTotalWeeks(delta: Int) {
+        val next = (_semesterConfig.value.totalWeeks + delta).coerceIn(1, 30)
+        val updated = _semesterConfig.value.copy(totalWeeks = next)
+        _semesterConfig.value = updated
+        repository.saveSemesterConfig(updated)
+        if (_previewWeek.value > next) _previewWeek.value = next
+    }
+
+    fun toggleScheduleBanner(enabled: Boolean) {
+        val updated = _semesterConfig.value.copy(includeBanner = enabled)
+        _semesterConfig.value = updated
+        repository.saveSemesterConfig(updated)
+    }
+
+    fun toggleSchedulePrac(enabled: Boolean) {
+        val updated = _semesterConfig.value.copy(includePrac = enabled)
+        _semesterConfig.value = updated
+        repository.saveSemesterConfig(updated)
+    }
+
+    fun setPreviewWeek(week: Int) {
+        val maxW = _semesterConfig.value.totalWeeks.coerceAtLeast(1)
+        _previewWeek.value = week.coerceIn(1, maxW)
+    }
+
+    fun jumpToCurrentWeekAndToday() {
+        val (curY, curT) = ScheduleAndExportUtils.getCurrentAcademicSemester()
+        if (_selectedYear.value != curY || _selectedTerm.value != curT) {
+            selectSemester(curY, curT)
+        }
+        val cfg = _semesterConfig.value
+        val wkStatus = ScheduleAndExportUtils.getWeekStatus(cfg.firstMonday, cfg.totalWeeks)
+        _previewWeek.value = wkStatus.week
+        _selectedDayIndex.value = todayDayIndex()
+    }
+
+    fun setScheduleViewMode(mode: String) {
+        _scheduleViewMode.value = mode
+    }
+
+    fun setSelectedDayIndex(dayIdx: Int) {
+        _selectedDayIndex.value = dayIdx.coerceIn(0, 6)
+    }
+
+    fun exportScheduleIcs(context: Context) {
+        val courses = currentSemesterCourses.value
+        if (courses.isEmpty()) {
+            showScheduleToast("warn", "当前学期暂无课程数据，请先登录并同步")
+            return
+        }
+        val cfg = _semesterConfig.value
+        val ics = ScheduleAndExportUtils.buildIcsContent(
+            courses = courses,
+            firstMondayStr = cfg.firstMonday,
+            includeBanner = cfg.includeBanner,
+            includePrac = cfg.includePrac,
+            totalWeeks = cfg.totalWeeks
+        )
+        val termName = if (cfg.term == 1) "上" else "下"
+        val fileName = "东华理工课表-${cfg.year}-${cfg.year + 1}学年${termName}学期.ics"
+        val ok = ScheduleAndExportUtils.exportAndShareFile(
+            context = context,
+            fileName = fileName,
+            content = ics,
+            mimeType = "text/calendar",
+            preferOpenDirect = true
+        )
+        if (ok) {
+            showScheduleToast("ok", "已导出 ICS 日历（共 ${courses.size} 门课程）")
+        }
+    }
+
+    fun exportScheduleExcel(context: Context) {
+        val courses = currentSemesterCourses.value
+        if (courses.isEmpty()) {
+            showScheduleToast("warn", "当前学期暂无课程数据，请先登录并同步")
+            return
+        }
+        val cfg = _semesterConfig.value
+        val excelContent = ScheduleAndExportUtils.buildScheduleExcelContent(
+            courses = courses,
+            year = cfg.year,
+            term = cfg.term
+        )
+        val fileName = "${cfg.year}-${cfg.year + 1}-${cfg.term} 课程表.xls"
+        val ok = ScheduleAndExportUtils.exportAndShareFile(
+            context = context,
+            fileName = fileName,
+            content = excelContent,
+            mimeType = "application/vnd.ms-excel"
+        )
+        if (ok) {
+            showScheduleToast("ok", "已导出 Excel 课表（共 ${courses.size} 门课程）")
+        }
+    }
+
+    fun exportScheduleJson(context: Context) {
+        val courses = currentSemesterCourses.value
+        if (courses.isEmpty()) {
+            showScheduleToast("warn", "当前学期暂无课程数据可导出")
+            return
+        }
+        val cfg = _semesterConfig.value
+        val json = ScheduleAndExportUtils.buildScheduleJsonContent(courses, cfg.year, cfg.term)
+        val fileName = "东华理工课表-${cfg.year}-${cfg.year + 1}-${cfg.term}.json"
+        val ok = ScheduleAndExportUtils.exportAndShareFile(
+            context = context,
+            fileName = fileName,
+            content = json,
+            mimeType = "application/json"
+        )
+        if (ok) {
+            showScheduleToast("ok", "已导出 JSON 课表备份（共 ${courses.size} 门）")
+        }
+    }
+
+    fun addOrUpdateManualCourse(
+        existingId: Long = 0,
+        name: String,
+        teacher: String,
+        position: String,
+        day: Int,
+        startSec: Int,
+        endSec: Int,
+        startWeek: Int,
+        endWeek: Int,
+        weekType: String
+    ) {
+        val cleanName = name.trim()
+        if (cleanName.isEmpty()) {
+            showScheduleToast("warn", "请填写课程名称")
+            return
+        }
+        val s1 = startSec.coerceIn(1, 12)
+        val s2 = endSec.coerceIn(s1, 12)
+        val w1 = startWeek.coerceIn(1, 30)
+        val w2 = endWeek.coerceIn(w1, 30)
+        val weeks = (w1..w2).filter { w ->
+            when (weekType) {
+                "odd" -> w % 2 == 1
+                "even" -> w % 2 == 0
+                else -> true
+            }
+        }.ifEmpty { listOf(w1) }
+
+        viewModelScope.launch {
+            val existing = if (existingId != 0L) {
+                currentSemesterCourses.value.firstOrNull { it.id == existingId }
+            } else null
+
+            val entity = CourseEntity(
+                id = existingId,
+                year = _selectedYear.value,
+                term = _selectedTerm.value,
+                name = cleanName,
+                teacher = teacher.trim().ifBlank { "未知教师" },
+                position = position.trim().ifBlank { "未指定地点" },
+                day = day.coerceIn(1, 7),
+                sectionsCsv = (s1..s2).joinToString(","),
+                weeksCsv = weeks.joinToString(","),
+                weekType = weekType,
+                originalWeeks = ScheduleAndExportUtils.formatWeeks(weeks),
+                isManual = existing?.isManual ?: true,
+                syncId = existing?.syncId ?: java.util.UUID.randomUUID().toString().lowercase(),
+                updatedAtMillis = System.currentTimeMillis(),
+                deletedAtMillis = null
+            )
+            if (existing != null) {
+                repository.updateCourse(entity)
+            } else {
+                repository.insertManualCourse(entity)
+            }
+            showScheduleToast("ok", if (existingId == 0L) "已手动添加课程「$cleanName」" else "已更新课程「$cleanName」")
+        }
+    }
+
+    fun deleteCourse(course: CourseEntity) {
+        viewModelScope.launch {
+            repository.deleteCourse(course)
+            showScheduleToast("ok", "已删除「${course.cleanName}」本时段全部周次")
+        }
+    }
+
+    fun deleteCourseSingleWeek(course: CourseEntity, week: Int) {
+        viewModelScope.launch {
+            val removedEntire = repository.deleteCourseSingleWeek(course, week)
+            showScheduleToast(
+                "ok",
+                if (removedEntire) "已删除「${course.cleanName}」" else "已移除「${course.cleanName}」第${week}周排课"
+            )
+        }
+    }
+
+    fun deleteAllMatchingCourses(course: CourseEntity) {
+        viewModelScope.launch {
+            val key = canonicalCourseKey(course.name, course.teacher)
+            val count = repository.deleteAllMatchingCourses(course.year, course.term, key)
+            showScheduleToast("ok", "已删除「${course.cleanName}」共 $count 个排课时段")
+        }
+    }
+
+    fun importScheduleFromUri(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            try {
+                val (fileName, rawText) = withContext(Dispatchers.IO) {
+                    var name = uri.lastPathSegment?.substringAfterLast("/") ?: "课表文件"
+                    try {
+                        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (idx >= 0) {
+                                    cursor.getString(idx)?.takeIf { it.isNotBlank() }?.let { name = it }
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                    val text = context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                        ?: ""
+                    name to text
+                }
+                if (rawText.isBlank()) {
+                    showScheduleToast("err", "文件内容为空，无法导入")
+                    return@launch
+                }
+                val cfg = _semesterConfig.value
+                val trimmed = rawText.trim().removePrefix("\uFEFF")
+                val isJson = trimmed.startsWith("{") || trimmed.startsWith("[")
+                val isIcs = !isJson && (trimmed.contains("BEGIN:VCALENDAR") || trimmed.contains("BEGIN:VEVENT"))
+                if (!isJson && !isIcs) {
+                    showScheduleToast("warn", "不支持的文件格式，请选择 JSON 或标准 ICS 文件")
+                    return@launch
+                }
+
+                if (isJson) {
+                    val result = ScheduleAndExportUtils.parseImportedScheduleJsonWithMeta(trimmed, cfg.year, cfg.term)
+                    if (result.courses.isEmpty()) {
+                        showScheduleToast("warn", "JSON 中未解析到有效课程，请检查文件内容")
+                        return@launch
+                    }
+                    val targetY = result.detectedYear ?: cfg.year
+                    val targetT = result.detectedTerm ?: cfg.term
+                    _pendingScheduleImport.value = PendingScheduleImport(
+                        sourceName = fileName,
+                        isIcs = false,
+                        rawText = trimmed,
+                        detectedYear = result.detectedYear,
+                        detectedTerm = result.detectedTerm,
+                        targetYear = targetY,
+                        targetTerm = targetT,
+                        courses = result.courses.map { it.copy(year = targetY, term = targetT) },
+                        replaceExisting = false
+                    )
+                } else {
+                    val parsed = ScheduleAndExportUtils.parseImportedScheduleIcs(trimmed, cfg.year, cfg.term, cfg.firstMonday)
+                    if (parsed.isEmpty()) {
+                        showScheduleToast("warn", "未在当前学期日期范围内解析到有效日程，可在预览中切换目标学期或检查首周周一")
+                    }
+                    _pendingScheduleImport.value = PendingScheduleImport(
+                        sourceName = fileName,
+                        isIcs = true,
+                        rawText = trimmed,
+                        detectedYear = null,
+                        detectedTerm = null,
+                        targetYear = cfg.year,
+                        targetTerm = cfg.term,
+                        courses = parsed,
+                        replaceExisting = false
+                    )
+                }
+            } catch (e: Exception) {
+                showScheduleToast("err", "读取导入文件失败: ${e.message}")
+            }
+        }
+    }
+
+    fun updatePendingImportTargetSemester(year: Int, term: Int) {
+        val cur = _pendingScheduleImport.value ?: return
+        val updatedCourses = if (cur.isIcs) {
+            val targetCfg = repository.getSemesterConfig(year, term)
+            ScheduleAndExportUtils.parseImportedScheduleIcs(cur.rawText, year, term, targetCfg.firstMonday)
+        } else {
+            cur.courses.map { it.copy(year = year, term = term) }
+        }
+        _pendingScheduleImport.value = cur.copy(
+            targetYear = year,
+            targetTerm = term,
+            courses = updatedCourses
+        )
+    }
+
+    fun togglePendingImportReplace(replace: Boolean) {
+        val cur = _pendingScheduleImport.value ?: return
+        _pendingScheduleImport.value = cur.copy(replaceExisting = replace)
+    }
+
+    fun confirmPendingScheduleImport() {
+        val pending = _pendingScheduleImport.value ?: return
+        _pendingScheduleImport.value = null
+        if (pending.courses.isEmpty()) {
+            showScheduleToast("warn", "当前目标学期无有效课程可导入")
+            return
+        }
+        viewModelScope.launch {
+            val (inserted, skipped) = repository.importCoursesWithMode(
+                year = pending.targetYear,
+                term = pending.targetTerm,
+                courses = pending.courses,
+                replaceTarget = pending.replaceExisting
+            )
+            if (_selectedYear.value != pending.targetYear || _selectedTerm.value != pending.targetTerm) {
+                _selectedYear.value = pending.targetYear
+                _selectedTerm.value = pending.targetTerm
+                val cfg = repository.getSemesterConfig(pending.targetYear, pending.targetTerm)
+                _semesterConfig.value = cfg
+                _previewWeek.value = ScheduleAndExportUtils.getWeekStatus(cfg.firstMonday, cfg.totalWeeks).week
+            }
+            val modeTxt = if (pending.replaceExisting) "已覆盖导入" else "已合并导入"
+            val skipTxt = if (skipped > 0) "（跳过 $skipped 门重复）" else ""
+            showScheduleToast("ok", "$modeTxt $inserted 门课程$skipTxt")
+        }
+    }
+
+    fun dismissPendingScheduleImport() {
+        _pendingScheduleImport.value = null
+    }
+
+    // --- Pre-Class Notification & Custom Homework/Task Reminder Handlers ---
+    fun setPreClassNotifyEnabled(enabled: Boolean) {
+        _preClassNotifyEnabled.value = enabled
+        repository.savePreClassNotifyEnabled(enabled)
+        val count = NotificationScheduler.reschedulePreClassReminders(
+            context = getApplication(),
+            courses = currentSemesterCourses.value,
+            config = _semesterConfig.value,
+            enabled = enabled,
+            leadMinutes = _preClassLeadMinutes.value
+        )
+        if (enabled) {
+            showScheduleToast(
+                "ok",
+                if (count > 0) "已开启课前提醒（未来7天已排程 $count 节）" else "已开启课前提醒（同步或添加课程后自动排程）"
+            )
+        } else {
+            showScheduleToast("ok", "已关闭课前系统提醒")
+        }
+    }
+
+    fun setPreClassLeadMinutes(minutes: Int) {
+        val clamped = minutes.coerceIn(5, 60)
+        _preClassLeadMinutes.value = clamped
+        repository.savePreClassLeadMinutes(clamped)
+        if (_preClassNotifyEnabled.value) {
+            val count = NotificationScheduler.reschedulePreClassReminders(
+                context = getApplication(),
+                courses = currentSemesterCourses.value,
+                config = _semesterConfig.value,
+                enabled = true,
+                leadMinutes = clamped
+            )
+            showScheduleToast("ok", "已调整为课前 $clamped 分钟提醒（已更新 $count 节排程）")
+        }
+    }
+
+    fun addCourseReminder(
+        courseName: String,
+        title: String,
+        note: String,
+        triggerAtMillis: Long,
+        leadMinutes: Int
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) {
+            showScheduleToast("warn", "请输入提醒标题")
+            return
+        }
+        viewModelScope.launch {
+            repository.addReminder(
+                CourseReminderEntity(
+                    courseName = courseName.trim(),
+                    title = cleanTitle,
+                    note = note.trim(),
+                    triggerAtMillis = triggerAtMillis,
+                    leadMinutes = leadMinutes.coerceIn(0, 1440),
+                    isDone = false
+                )
+            )
+            showScheduleToast("ok", "已设置系统提醒「$cleanTitle」")
+        }
+    }
+
+    fun updateCourseReminder(
+        existing: CourseReminderEntity,
+        courseName: String,
+        title: String,
+        note: String,
+        triggerAtMillis: Long,
+        leadMinutes: Int
+    ) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) {
+            showScheduleToast("warn", "请输入提醒标题")
+            return
+        }
+        viewModelScope.launch {
+            repository.updateReminder(
+                existing.copy(
+                    courseName = courseName.trim(),
+                    title = cleanTitle,
+                    note = note.trim(),
+                    triggerAtMillis = triggerAtMillis,
+                    leadMinutes = leadMinutes.coerceIn(0, 1440)
+                )
+            )
+            showScheduleToast("ok", "已更新提醒「$cleanTitle」")
+        }
+    }
+
+    fun setReminderDone(reminder: CourseReminderEntity, done: Boolean) {
+        viewModelScope.launch {
+            repository.toggleReminderDone(reminder.id, done)
+        }
+    }
+
+    fun toggleReminderDone(reminder: CourseReminderEntity) {
+        viewModelScope.launch {
+            repository.toggleReminderDone(reminder.id, !reminder.isDone)
+        }
+    }
+
+    fun deleteReminder(reminder: CourseReminderEntity) {
+        viewModelScope.launch {
+            repository.deleteReminder(reminder.id)
+            showScheduleToast("ok", "已删除提醒「${reminder.title}」")
+        }
+    }
+
+    // --- Grade & GPA Analysis Handlers ---
+    fun getSemesterOptions(grades: List<GradeEntity>): List<SemesterOption> {
+        return grades
+            .groupBy { it.semKey }
+            .map { (k, list) ->
+                val first = list.first()
+                SemesterOption(key = k, label = first.semLabel, sort = first.semSort)
+            }
+            .sortedBy { it.sort }
+    }
+
+    fun setGradeSemesterQuickMode(mode: String, allOptions: List<SemesterOption>) {
+        _semTouched.value = true
+        if (allOptions.isEmpty()) return
+        when (mode) {
+            "recent" -> _selectedSemKeys.value = setOf(allOptions.last().key)
+            "year" -> {
+                val latestYear = allOptions.last().key.substringBefore("|")
+                _selectedSemKeys.value = allOptions
+                    .filter { it.key.startsWith("$latestYear|") }
+                    .map { it.key }
+                    .toSet()
+            }
+            "all" -> _selectedSemKeys.value = emptySet()
+        }
+    }
+
+    fun toggleSemesterChip(semKey: String) {
+        _semTouched.value = true
+        val cur = _selectedSemKeys.value.toMutableSet()
+        if (cur.contains(semKey)) cur.remove(semKey) else cur.add(semKey)
+        _selectedSemKeys.value = cur
+    }
+
+    fun toggleSemExpanded() {
+        _semExpanded.value = !_semExpanded.value
+    }
+
+    fun toggleGradeNature(category: GradeNatureCategory) {
+        val cur = _selectedGradeNatures.value.toMutableSet()
+        if (cur.contains(category)) {
+            cur.remove(category)
+        } else {
+            cur.add(category)
+        }
+        _selectedGradeNatures.value = cur
+    }
+
+    fun toggleExcludeFail() {
+        _excludeFail.value = !_excludeFail.value
+    }
+
+    fun setGradeSearchQuery(query: String) {
+        _gradeSearchQuery.value = query
+    }
+
+    fun toggleGradeSort(key: GradeSortKey) {
+        if (_gradeSortKey.value == key) {
+            _gradeSortAsc.value = !_gradeSortAsc.value
+        } else {
+            _gradeSortKey.value = key
+            _gradeSortAsc.value = true
+        }
+    }
+
+    fun toggleExpandedGrade(id: Long) {
+        _expandedGradeId.value = if (_expandedGradeId.value == id) null else id
+    }
+
+    fun computeFilteredGrades(
+        grades: List<GradeEntity>,
+        semKeys: Set<String>,
+        selectedNatures: Set<GradeNatureCategory>,
+        excludeFail: Boolean,
+        query: String,
+        sortKey: GradeSortKey?,
+        sortAsc: Boolean
+    ): List<GradeEntity> {
+        val filtered = grades.filter { g ->
+            if (!selectedNatures.contains(g.natureCategory)) return@filter false
+            if (excludeFail && g.isFail) return@filter false
+            if (semKeys.isNotEmpty() && !semKeys.contains(g.semKey)) return@filter false
+            if (query.isNotBlank() && !ScheduleAndExportUtils.matchGradeQuery(g, query)) return@filter false
+            true
+        }
+        if (sortKey == null) return filtered
+        return filtered.sortedWith { a, b ->
+            val cmp = when (sortKey) {
+                GradeSortKey.NAME -> a.name.compareTo(b.name)
+                GradeSortKey.CREDIT -> a.credit.compareTo(b.credit)
+                GradeSortKey.SCORE -> a.scoreNum.compareTo(b.scoreNum)
+                GradeSortKey.POINT -> a.point.compareTo(b.point)
+                GradeSortKey.CREDIT_POINT -> a.creditPoint.compareTo(b.creditPoint)
+            }
+            if (sortAsc) cmp else -cmp
+        }
+    }
+
+    fun computeGradeStats(
+        visibleGrades: List<GradeEntity>,
+        failCountInScope: Int
+    ): GradeStats {
+        if (visibleGrades.isEmpty()) {
+            return GradeStats(
+                count = 0,
+                totalCredit = 0.0,
+                totalCreditPoint = 0.0,
+                avgPoint = "-",
+                gpa = "-",
+                gpaNumeric = 0f,
+                arithAvg = "-",
+                weightedAvg = "-",
+                failCount = failCountInScope
+            )
+        }
+        var totalCredit = 0.0
+        var totalCP = 0.0
+        var sumScore = 0.0
+        var sumWeightedScore = 0.0
+        var sumPoint = 0.0
+        for (g in visibleGrades) {
+            totalCredit += g.credit
+            totalCP += g.creditPoint
+            sumScore += g.scoreNum
+            sumWeightedScore += g.scoreNum * g.credit
+            sumPoint += g.point
+        }
+        val count = visibleGrades.size
+        val gpaVal = if (totalCredit > 0) totalCP / totalCredit else 0.0
+        val weightVal = if (totalCredit > 0) sumWeightedScore / totalCredit else 0.0
+        val arithVal = sumScore / count
+        val avgPtVal = sumPoint / count
+
+        return GradeStats(
+            count = count,
+            totalCredit = String.format(Locale.US, "%.1f", totalCredit).toDouble(),
+            totalCreditPoint = String.format(Locale.US, "%.2f", totalCP).toDouble(),
+            avgPoint = String.format(Locale.US, "%.2f", avgPtVal),
+            gpa = if (totalCredit > 0) String.format(Locale.US, "%.2f", gpaVal) else "-",
+            gpaNumeric = gpaVal.toFloat(),
+            arithAvg = String.format(Locale.US, "%.2f", arithVal),
+            weightedAvg = if (totalCredit > 0) String.format(Locale.US, "%.2f", weightVal) else "-",
+            failCount = failCountInScope
+        )
+    }
+
+    fun currentSemLabel(semKeys: Set<String>, allOptions: List<SemesterOption>): String {
+        if (semKeys.isEmpty()) return "全部学期"
+        if (semKeys.size == 1) {
+            val k = semKeys.first()
+            return allOptions.find { it.key == k }?.label ?: "本学期"
+        }
+        val labels = allOptions.filter { semKeys.contains(it.key) }.map { it.label }
+        return "${labels.joinToString(" + ")}（合并）"
+    }
+
+    fun exportGradesExcel(context: Context, visibleGrades: List<GradeEntity>, semTitle: String) {
+        if (visibleGrades.isEmpty()) return
+        val content = ScheduleAndExportUtils.buildGradesExcelContent(visibleGrades, semTitle)
+        val student = repository.getStudentName().ifBlank { "学生" }
+        val safeSem = semTitle.replace(Regex("[/\\\\:*?\"<>|]"), "_")
+        val fileName = "${student}_${safeSem}_成绩明细.xls"
+        ScheduleAndExportUtils.exportAndShareFile(
+            context = context,
+            fileName = fileName,
+            content = content,
+            mimeType = "application/vnd.ms-excel"
+        )
+    }
+
+    // --- Course Grabber Assistant Handlers (100% Real DOM Execution) ---
+    private fun appendLog(msg: String, level: LogLevel = LogLevel.INFO, code: String? = null) {
+        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+        val logItem = TerminalLog(
+            time = timeFmt.format(Date()),
+            message = msg,
+            level = level,
+            courseCode = code
+        )
+        val current = _terminalLogs.value.toMutableList()
+        current.add(logItem)
+        if (current.size > 100) current.removeAt(0)
+        _terminalLogs.value = current
+    }
+
+    fun openGrabberPageInWeb() {
+        _isWebViewAttached.value = true
+        _showAuthSheet.value = true
+        webEngine.openGrabberPage(_networkRoute.value)
+    }
+
+    // --- Native Self-Selection Course Browser Handlers ---
+    fun setSelectableSearchQuery(q: String) {
+        _selectableSearchQuery.value = q
+    }
+
+    fun setOnlyAvailableFilter(enabled: Boolean) {
+        _onlyAvailableFilter.value = enabled
+    }
+
+    fun setHideConflictFilter(enabled: Boolean) {
+        _hideConflictFilter.value = enabled
+    }
+
+    fun fetchSelectableCoursesNow() {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            _selectableNotice.value = "尚未登录正方教务，请先完成统一认证"
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        _isWebViewAttached.value = true
+        _isLoadingSelectable.value = true
+        _selectableNotice.value = "正在从正方教务拉取可选课程列表…"
+        if (webEngine.currentLoadedUrl.lowercase().contains("/xsxk/")) {
+            webEngine.fetchSelectableCoursesFromPage(autoClickQuery = true)
+        } else {
+            webEngine.openGrabberPage(_networkRoute.value)
+        }
+    }
+
+    fun selectSelectableTab(tabIndex: Int) {
+        _isLoadingSelectable.value = true
+        webEngine.switchSelectableCategoryTab(tabIndex)
+    }
+
+    fun directSelectOrDropCourse(item: SelectableCourseItem, isDrop: Boolean) {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        showGrabberToast("ok", if (isDrop) "正在退选 ${item.name}…" else "正在提交选课 ${item.name}…", 2000L)
+        webEngine.triggerDirectSelectOrDrop(item.id, item.name, isDrop)
+    }
+
+    fun addSelectableCourseToMonitor(item: SelectableCourseItem) {
+        val codeOrName = item.kch.ifBlank { item.name }
+        val ok = addGrabTarget(
+            code = codeOrName,
+            priority = 1,
+            replaceCode = "",
+            timeFilter = item.timeInfo.takeIf { it != "见教务详情" } ?: "",
+            teacherFilter = item.teacher.takeIf { it != "未知教师" } ?: ""
+        )
+        if (ok) {
+            showGrabberToast("ok", "已加入捡漏监控：${item.name}")
+        } else {
+            showGrabberToast("warn", "「${item.name}」已在监控队列中")
+        }
+    }
+
+    fun addGrabTarget(
+        code: String,
+        priority: Int,
+        replaceCode: String,
+        timeFilter: String,
+        teacherFilter: String
+    ): Boolean {
+        val cleanCode = code.trim()
+        if (cleanCode.isEmpty()) return false
+        if (grabTargets.value.any { it.code.equals(cleanCode, ignoreCase = true) }) {
+            appendLog("课程 [$cleanCode] 已在监控列表中", LogLevel.WARNING)
+            return false
+        }
+        viewModelScope.launch {
+            repository.addGrabTarget(
+                GrabTargetEntity(
+                    code = cleanCode,
+                    priority = priority.coerceAtLeast(1),
+                    replaceCode = replaceCode.trim(),
+                    timeFilterCsv = timeFilter.trim(),
+                    teacherFilterCsv = teacherFilter.trim(),
+                    status = "PENDING"
+                )
+            )
+            appendLog("已添加 $cleanCode (优先级 P${priority.coerceAtLeast(1)})", LogLevel.SUCCESS)
+        }
+        return true
+    }
+
+    fun deleteGrabTarget(target: GrabTargetEntity) {
+        viewModelScope.launch {
+            repository.deleteGrabTarget(target.id)
+            appendLog("已移除监控课程 ${target.code}", LogLevel.WARNING)
+        }
+    }
+
+    fun setAutoRefresh(enabled: Boolean) {
+        _autoRefresh.value = enabled
+        appendLog(
+            if (enabled) "开启自动刷新 (每 ${_refreshIntervalSec.value} 秒)" else "关闭自动刷新",
+            LogLevel.INFO
+        )
+    }
+
+    fun setRefreshIntervalSec(sec: Int) {
+        _refreshIntervalSec.value = sec.coerceIn(2, 120)
+    }
+
+    fun startGrabber() {
+        if (_isGrabberRunning.value) return
+        val targets = grabTargets.value
+        if (targets.isEmpty()) {
+            appendLog("请先在「目标与定时」中添加待选课程", LogLevel.WARNING)
+            return
+        }
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            appendLog("尚未登录正方教务，正在打开登录窗口…", LogLevel.WARNING)
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        if (!webEngine.currentLoadedUrl.lowercase().contains("/xsxk/")) {
+            appendLog("正在后台打开教务自主选课页面，加载完成后开始轮询…", LogLevel.INFO)
+            _isWebViewAttached.value = true
+            webEngine.openGrabberPage(_networkRoute.value)
+        }
+
+        cancelCountdownSchedule()
+        _isGrabberRunning.value = true
+        _grabAttempts.value = 0
+
+        grabberJob = viewModelScope.launch {
+            repository.resetAllGrabTargetStatuses()
+            appendLog("开始真实 DOM 监控 ${targets.size} 门课程", LogLevel.SUCCESS)
+
+            while (_isGrabberRunning.value) {
+                val attempt = _grabAttempts.value + 1
+                _grabAttempts.value = attempt
+
+                val pendingTargets = grabTargets.value
+                    .filter { it.status == "PENDING" }
+                    .sortedBy { it.priority }
+
+                if (pendingTargets.isEmpty()) {
+                    appendLog("所有待选课程均已选上，自动停止监控", LogLevel.SUCCESS)
+                    _isGrabberRunning.value = false
+                    break
+                }
+
+                val shouldRefreshNow = _autoRefresh.value &&
+                    (attempt == 1 || attempt % _refreshIntervalSec.value.coerceAtLeast(2) == 0)
+
+                val targetsJson = webEngine.buildTargetsJson(pendingTargets)
+                webEngine.executeDomGrabStep(targetsJson, shouldRefreshNow)
+                delay(1200)
+            }
+        }
+    }
+
+    fun stopGrabber() {
+        if (!_isGrabberRunning.value) return
+        _isGrabberRunning.value = false
+        grabberJob?.cancel()
+        grabberJob = null
+        appendLog("已停止选课监控", LogLevel.WARNING)
+    }
+
+    fun startCountdownSchedule(seconds: Int) {
+        if (seconds <= 0) return
+        countdownJob?.cancel()
+        _countdownTotalSec.value = seconds
+        _countdownRemainingSec.value = seconds
+        appendLog("定时抢课已启动，将在 ${seconds} 秒后自动开抢", LogLevel.INFO)
+
+        countdownJob = viewModelScope.launch {
+            while (_countdownRemainingSec.value > 0) {
+                delay(1000)
+                _countdownRemainingSec.value -= 1
+            }
+            _countdownTotalSec.value = 0
+            startGrabber()
+        }
+    }
+
+    fun cancelCountdownSchedule() {
+        if (countdownJob != null) {
+            countdownJob?.cancel()
+            countdownJob = null
+            _countdownRemainingSec.value = 0
+            _countdownTotalSec.value = 0
+            appendLog("已取消定时抢课倒计时", LogLevel.WARNING)
+        }
+    }
+
+    fun clearTerminalLogs() {
+        _terminalLogs.value = emptyList()
+    }
+
+    // --- Pingjiao Teaching Evaluation Handlers (100% Real DOM Execution) ---
+    fun fetchPingjiaoListFromJwglxt() {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            _pingjiaoStatusMsg.value = "尚未登录正方教务，请先完成统一认证"
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        _isWebViewAttached.value = true
+        _pingjiaoStatusMsg.value = "正在从正方教务拉取评教课程列表…"
+        if (webEngine.currentLoadedUrl.lowercase().contains("/xspj")) {
+            webEngine.injectPingjiaoListExtractor()
+        } else {
+            webEngine.openPingjiaoPage(_networkRoute.value)
+        }
+    }
+
+    fun selectPingjiaoCourse(index: Int) {
+        val list = _pingjiaoCourses.value
+        if (index in list.indices) {
+            _currentPingjiaoIndex.value = index
+            val c = list[index]
+            webEngine.selectPingjiaoRowInWeb(c.id)
+            _pingjiaoStatusMsg.value = "已选中【${c.courseName}】(${c.teacherName})，正在加载教务评价项…"
+        }
+    }
+
+    fun fillPingjiaoExcellent() {
+        if (_pingjiaoCourses.value.isEmpty()) {
+            _pingjiaoStatusMsg.value = "请先拉取教务评教列表并选中一门课程"
+            return
+        }
+        val praise = ScheduleAndExportUtils.PRAISE_POOL.random()
+        webEngine.executeDomPingjiaoFill(mixMode = false, onlyText = false, praiseText = praise)
+        updateCurrentPingjiaoPreview("全优", praise)
+    }
+
+    fun fillPingjiaoMixed() {
+        if (_pingjiaoCourses.value.isEmpty()) {
+            _pingjiaoStatusMsg.value = "请先拉取教务评教列表并选中一门课程"
+            return
+        }
+        val praise = ScheduleAndExportUtils.PRAISE_POOL.random()
+        webEngine.executeDomPingjiaoFill(mixMode = true, onlyText = false, praiseText = praise)
+        updateCurrentPingjiaoPreview("混合 (含1良好)", praise)
+    }
+
+    fun fillPingjiaoTextOnly() {
+        if (_pingjiaoCourses.value.isEmpty()) {
+            _pingjiaoStatusMsg.value = "请先拉取教务评教列表并选中一门课程"
+            return
+        }
+        val praise = ScheduleAndExportUtils.PRAISE_POOL.random()
+        webEngine.executeDomPingjiaoFill(mixMode = false, onlyText = true, praiseText = praise)
+        updateCurrentPingjiaoPreview(null, praise)
+    }
+
+    fun saveCurrentPingjiao() {
+        if (_pingjiaoCourses.value.isEmpty()) return
+        webEngine.clickPingjiaoSaveOrSubmit(isFinalSubmit = false)
+    }
+
+    fun jumpNextPendingPingjiao() {
+        val list = _pingjiaoCourses.value
+        if (list.isEmpty()) {
+            _pingjiaoStatusMsg.value = "尚未拉取评教列表"
+            return
+        }
+        val curIdx = _currentPingjiaoIndex.value
+        val nextAfter = (curIdx + 1 until list.size).firstOrNull { list[it].isPending }
+            ?: list.indices.firstOrNull { list[it].isPending }
+
+        if (nextAfter != null) {
+            selectPingjiaoCourse(nextAfter)
+        } else {
+            _pingjiaoStatusMsg.value = "当前列表无更多待评课程"
+        }
+    }
+
+    private fun updateCurrentPingjiaoPreview(mode: String?, praise: String) {
+        val list = _pingjiaoCourses.value.toMutableList()
+        val idx = _currentPingjiaoIndex.value
+        if (idx in list.indices) {
+            val cur = list[idx]
+            list[idx] = cur.copy(
+                filledMode = mode ?: cur.filledMode,
+                comment = praise
+            )
+            _pingjiaoCourses.value = list
+        }
+    }
+
+    // --- Academic Progress (N105515) Handlers ---
+
+    fun fetchAcademicProgressNow() {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            _academicProgressError.value = "请先完成统一认证登录并进入正方教务"
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        _isWebViewAttached.value = true
+        _isLoadingAcademicProgress.value = true
+        _academicProgressError.value = null
+        val ok = webEngine.fetchAcademicProgress()
+        if (!ok) {
+            _isLoadingAcademicProgress.value = false
+            _academicProgressError.value = "未检测到教务会话，请先登录"
+        }
+    }
+
+    fun openAcademicProgressWebPage() {
+        val base = webEngine.detectedJwglxtBase
+        if (!base.isNullOrBlank()) {
+            openAuthWebView("$base/xsxy/xsxyqk_cxXsxyqkIndex.html?gnmkdm=N105515&layout=default")
+        } else {
+            openAuthWebView(_networkRoute.value.portalUrl)
+        }
+    }
+
+    // --- Official Transcript PDF (N558020) Handlers ---
+    private var lastTranscriptFormatLabel: String = "中文成绩单"
+
+    fun fetchOfficialTranscriptPdf(isA3: Boolean, formatLabel: String = lastTranscriptFormatLabel) {
+        val cleanFormat = formatLabel.trim().ifBlank { "中文成绩单" }
+        lastTranscriptFormatLabel = cleanFormat
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            _transcriptPdfState.value = TranscriptPdfState.Error("请先登录正方教务后再获取官方成绩单")
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        _isWebViewAttached.value = true
+        val paper = if (isA3) "A3" else "A4"
+        _transcriptPdfState.value = TranscriptPdfState.Loading("$paper · $cleanFormat")
+        val ok = webEngine.fetchOfficialTranscriptPdf(isA3, cleanFormat)
+        if (!ok) {
+            _transcriptPdfState.value = TranscriptPdfState.Error("未检测到教务会话，请先登录")
+        }
+    }
+
+    fun dismissTranscriptPdf() {
+        _transcriptPdfState.value = TranscriptPdfState.Idle
+    }
+
+    fun openTranscriptWebPage() {
+        val base = webEngine.detectedJwglxtBase
+        dismissTranscriptPdf()
+        if (!base.isNullOrBlank()) {
+            openAuthWebView("$base/bysxxcx/xscjzbdy_cxXscjzbdyIndex.html?gnmkdm=N558020&layout=default")
+        } else {
+            openAuthWebView(_networkRoute.value.portalUrl)
+        }
+    }
+
+    // --- Empty Classroom Finder (N2155) Handlers ---
+
+    private fun computeCurrentNowSections(): List<Int> {
+        val cal = Calendar.getInstance()
+        val mins = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        return when {
+            mins < 9 * 60 + 40 -> listOf(1, 2)
+            mins < 11 * 60 + 50 -> listOf(3, 4)
+            mins < 15 * 60 + 40 -> listOf(5, 6)
+            mins < 17 * 60 + 50 -> listOf(7, 8)
+            mins < 20 * 60 + 40 -> listOf(9, 10)
+            else -> listOf(11, 12)
+        }
+    }
+
+    fun initEmptyClassroomFinder() {
+        val cfg = _semesterConfig.value
+        val curWk = ScheduleAndExportUtils.getWeekStatus(cfg.firstMonday, cfg.totalWeeks).week
+        _emptyRoomWeek.value = curWk
+        _emptyRoomDay.value = todayDayIndex() + 1
+        if (_emptyRoomPreset.value == "now") {
+            _emptyRoomSections.value = computeCurrentNowSections()
+        }
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            _emptyRoomError.value = "请先登录正方教务后自动查询空闲教室"
+            return
+        }
+        _isWebViewAttached.value = true
+        _isLoadingEmptyRooms.value = true
+        _emptyRoomError.value = null
+        if (_emptyRoomMeta.value == null) {
+            webEngine.loadEmptyClassroomMeta()
+        } else {
+            queryEmptyClassroomsNow()
+        }
+    }
+
+    fun selectEmptyRoomPreset(preset: String) {
+        _emptyRoomPreset.value = preset
+        val cfg = _semesterConfig.value
+        val curWk = ScheduleAndExportUtils.getWeekStatus(cfg.firstMonday, cfg.totalWeeks).week
+        when (preset) {
+            "now" -> {
+                _emptyRoomWeek.value = curWk
+                _emptyRoomDay.value = todayDayIndex() + 1
+                _emptyRoomSections.value = computeCurrentNowSections()
+            }
+            "morning" -> {
+                _emptyRoomWeek.value = curWk
+                _emptyRoomDay.value = todayDayIndex() + 1
+                _emptyRoomSections.value = listOf(1, 2, 3, 4)
+            }
+            "afternoon" -> {
+                _emptyRoomWeek.value = curWk
+                _emptyRoomDay.value = todayDayIndex() + 1
+                _emptyRoomSections.value = listOf(5, 6, 7, 8)
+            }
+            "evening" -> {
+                _emptyRoomWeek.value = curWk
+                _emptyRoomDay.value = todayDayIndex() + 1
+                _emptyRoomSections.value = listOf(9, 10, 11, 12)
+            }
+            "tomorrow" -> {
+                val todayNum = todayDayIndex() + 1
+                if (todayNum >= 7) {
+                    _emptyRoomWeek.value = (curWk + 1).coerceAtMost(25)
+                    _emptyRoomDay.value = 1
+                } else {
+                    _emptyRoomWeek.value = curWk
+                    _emptyRoomDay.value = todayNum + 1
+                }
+                _emptyRoomSections.value = listOf(1, 2)
+            }
+            "custom" -> return
+        }
+        queryEmptyClassroomsNow()
+    }
+
+    fun selectEmptyRoomQuickSections(sections: List<Int>) {
+        _emptyRoomSections.value = sections.sorted().ifEmpty { listOf(1, 2) }
+        if (_emptyRoomPreset.value != "tomorrow") {
+            _emptyRoomPreset.value = "custom"
+        }
+        queryEmptyClassroomsNow()
+    }
+
+    fun selectEmptyRoomMinSeats(minSeats: Int) {
+        _emptyRoomMinSeats.value = minSeats.coerceAtLeast(0)
+    }
+
+    fun updateEmptyRoomCustomTime(week: Int, day: Int, sections: List<Int>) {
+        _emptyRoomPreset.value = "custom"
+        _emptyRoomWeek.value = week.coerceIn(1, 25)
+        _emptyRoomDay.value = day.coerceIn(1, 7)
+        _emptyRoomSections.value = sections.sorted().ifEmpty { listOf(1, 2) }
+        queryEmptyClassroomsNow()
+    }
+
+    fun selectEmptyRoomCampus(campusId: String) {
+        if (_emptyRoomCampusId.value == campusId) return
+        _emptyRoomCampusId.value = campusId
+        repository.saveLastEmptyRoomCampus(campusId)
+        _emptyRoomBuildingId.value = ""
+        _isLoadingEmptyRooms.value = true
+        webEngine.changeEmptyClassroomCampus(campusId)
+    }
+
+    fun selectEmptyRoomBuilding(buildingId: String) {
+        _emptyRoomBuildingId.value = buildingId
+        queryEmptyClassroomsNow()
+    }
+
+    fun selectEmptyRoomCategory(categoryId: String) {
+        _emptyRoomCategoryId.value = categoryId
+        queryEmptyClassroomsNow()
+    }
+
+    fun setEmptyRoomKeyword(keyword: String) {
+        _emptyRoomKeyword.value = keyword
+    }
+
+    fun queryEmptyClassroomsNow() {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            _emptyRoomError.value = "尚未登录正方教务，请先完成统一认证"
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        val meta = _emptyRoomMeta.value
+        if (meta == null) {
+            _isWebViewAttached.value = true
+            _isLoadingEmptyRooms.value = true
+            webEngine.loadEmptyClassroomMeta()
+            return
+        }
+        val xnm = meta.xnm.ifBlank { _selectedYear.value.toString() }
+        val xqm = meta.xqm.ifBlank { if (_selectedTerm.value == 1) "3" else "12" }
+        _isWebViewAttached.value = true
+        _isLoadingEmptyRooms.value = true
+        _emptyRoomError.value = null
+        webEngine.queryEmptyClassrooms(
+            xnm = xnm,
+            xqm = xqm,
+            campusId = _emptyRoomCampusId.value,
+            buildingId = _emptyRoomBuildingId.value,
+            categoryId = _emptyRoomCategoryId.value,
+            week = _emptyRoomWeek.value,
+            dayOfWeek = _emptyRoomDay.value,
+            sections = _emptyRoomSections.value,
+            keyword = _emptyRoomKeyword.value.trim()
+        )
+    }
+
+    fun openEmptyClassroomWebPage() {
+        val base = webEngine.detectedJwglxtBase
+        if (!base.isNullOrBlank()) {
+            openAuthWebView("$base/cdjy/cdjy_cxKxcdlb.html?gnmkdm=N2155&layout=default")
+        } else {
+            openAuthWebView(_networkRoute.value.portalUrl)
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "东华理工教务助手",
+  "description": "东华理工大学教务系统原生移动助手：支持校园统一认证与aTrust WebVPN双通道切换、离线课表与ICS日历/Excel导出、交互式成绩与GPA分析、选课监控助手及一键教学评价。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

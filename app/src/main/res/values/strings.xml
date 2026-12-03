@@ -1,0 +1,16 @@
+<resources>
+    <string name="app_name">东华理工教务助手</string>
+    <string name="nav_schedule">课表</string>
+    <string name="nav_grades">成绩</string>
+    <string name="nav_grabber">选课</string>
+    <string name="nav_more">更多</string>
+    <string name="nav_pingjiao">评教</string>
+    <string name="tool_empty_classrooms">空闲教室</string>
+    <string name="tool_transcript_pdf">官方成绩单</string>
+    <string name="tool_academic_progress">学业进度</string>
+    <string name="network_campus">校内 ehall</string>
+    <string name="network_atrust">aTrust WebVPN</string>
+    <string name="auth_login">统一认证</string>
+    <string name="export_ics">导出 ICS 日历</string>
+    <string name="export_excel">导出 Excel</string>
+</resources>
