@@ -34,10 +34,12 @@ abstract class EcutDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE courses ADD COLUMN syncId TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE courses ADD COLUMN updatedAtMillis INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE courses ADD COLUMN deletedAtMillis INTEGER")
+                db.execSQL("ALTER TABLE courses ADD COLUMN updatedByDeviceId TEXT NOT NULL DEFAULT ''")
 
                 db.execSQL("ALTER TABLE course_reminders ADD COLUMN syncId TEXT NOT NULL DEFAULT ''")
                 db.execSQL("ALTER TABLE course_reminders ADD COLUMN updatedAtMillis INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE course_reminders ADD COLUMN deletedAtMillis INTEGER")
+                db.execSQL("ALTER TABLE course_reminders ADD COLUMN updatedByDeviceId TEXT NOT NULL DEFAULT ''")
 
                 // Backfill unique UUID v4 syncId & initial updatedAtMillis for existing courses
                 val courseIds = mutableListOf<Long>()

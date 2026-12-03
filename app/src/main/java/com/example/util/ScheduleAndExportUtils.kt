@@ -785,6 +785,7 @@ object ScheduleAndExportUtils {
             obj.put("isManual", c.isManual)
             obj.put("syncId", c.syncId)
             obj.put("updatedAtMillis", c.updatedAtMillis)
+            if (c.updatedByDeviceId.isNotBlank()) obj.put("updatedByDeviceId", c.updatedByDeviceId)
             arr.put(obj)
         }
         root.put("courses", arr)
@@ -878,6 +879,7 @@ object ScheduleAndExportUtils {
                 }
                 val syncId = obj.optString("syncId").trim().ifBlank { UUID.randomUUID().toString().lowercase() }
                 val updatedAt = obj.optLong("updatedAtMillis", 0L).takeIf { it > 0L } ?: now
+                val updatedByDeviceId = obj.optString("updatedByDeviceId").trim()
                 val rowYear = obj.optInt("year", 0).takeIf { it in 2000..2100 } ?: y
                 val rowTerm = obj.optInt("term", 0).takeIf { it in 1..2 } ?: t
 
@@ -902,7 +904,8 @@ object ScheduleAndExportUtils {
                         isManual = isManual,
                         syncId = syncId,
                         updatedAtMillis = updatedAt,
-                        deletedAtMillis = null
+                        deletedAtMillis = null,
+                        updatedByDeviceId = updatedByDeviceId
                     )
                 )
             }

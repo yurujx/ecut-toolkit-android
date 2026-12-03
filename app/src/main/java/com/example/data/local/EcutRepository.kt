@@ -150,12 +150,21 @@ class EcutRepository(
         prefs.edit().putString("course_color_overrides", obj.toString()).apply()
     }
 
+    fun getOrCreateDeviceSyncId(): String {
+        val existing = prefs.getString("sync_device_id", null)?.trim()
+        if (!existing.isNullOrEmpty()) return existing
+        val created = java.util.UUID.randomUUID().toString().lowercase()
+        prefs.edit().putString("sync_device_id", created).apply()
+        return created
+    }
+
     suspend fun replaceSemesterCourses(year: Int, term: Int, courses: List<CourseEntity>) {
         // Preserve manually added/imported courses (isManual = 1) during jwglxt re-sync
         dao.deleteSyncedCoursesForSemester(year, term)
         if (courses.isNotEmpty()) {
             val now = System.currentTimeMillis()
-            dao.insertCourses(courses.map { it.copy(updatedAtMillis = now, deletedAtMillis = null) })
+            val devId = getOrCreateDeviceSyncId()
+            dao.insertCourses(courses.map { it.copy(updatedAtMillis = now, deletedAtMillis = null, updatedByDeviceId = devId) })
         }
     }
 
@@ -165,7 +174,8 @@ class EcutRepository(
             course.copy(
                 isManual = true,
                 updatedAtMillis = now,
-                deletedAtMillis = null
+                deletedAtMillis = null,
+                updatedByDeviceId = getOrCreateDeviceSyncId()
             )
         )
     }
@@ -174,7 +184,8 @@ class EcutRepository(
         dao.updateCourse(
             course.copy(
                 updatedAtMillis = System.currentTimeMillis(),
-                deletedAtMillis = null
+                deletedAtMillis = null,
+                updatedByDeviceId = getOrCreateDeviceSyncId()
             )
         )
     }
@@ -182,7 +193,8 @@ class EcutRepository(
     suspend fun insertImportedCourses(courses: List<CourseEntity>) {
         if (courses.isNotEmpty()) {
             val now = System.currentTimeMillis()
-            dao.insertCourses(courses.map { it.copy(updatedAtMillis = now, deletedAtMillis = null) })
+            val devId = getOrCreateDeviceSyncId()
+            dao.insertCourses(courses.map { it.copy(updatedAtMillis = now, deletedAtMillis = null, updatedByDeviceId = devId) })
         }
     }
 
@@ -200,6 +212,7 @@ class EcutRepository(
         replaceTarget: Boolean
     ): Pair<Int, Int> {
         val now = System.currentTimeMillis()
+        val devId = getOrCreateDeviceSyncId()
         val normalized = courses.map {
             it.copy(
                 id = 0,
@@ -207,12 +220,13 @@ class EcutRepository(
                 term = term,
                 syncId = it.syncId.ifBlank { java.util.UUID.randomUUID().toString().lowercase() },
                 updatedAtMillis = now,
-                deletedAtMillis = null
+                deletedAtMillis = null,
+                updatedByDeviceId = it.updatedByDeviceId.ifBlank { devId }
             )
         }
         if (replaceTarget) {
             dao.deleteSyncedCoursesForSemester(year, term)
-            dao.softDeleteManualCoursesForSemester(year, term, now)
+            dao.softDeleteManualCoursesForSemester(year, term, now, devId)
             if (normalized.isNotEmpty()) {
                 dao.insertCourses(normalized)
             }
@@ -244,7 +258,7 @@ class EcutRepository(
 
     suspend fun deleteCourse(course: CourseEntity) {
         if (course.isManual) {
-            dao.softDeleteCourseById(course.id, System.currentTimeMillis())
+            dao.softDeleteCourseById(course.id, System.currentTimeMillis(), getOrCreateDeviceSyncId())
         } else {
             dao.deleteCourseById(course.id)
         }
@@ -270,7 +284,8 @@ class EcutRepository(
                 weeksCsv = remaining.joinToString(","),
                 weekType = weekType,
                 originalWeeks = ScheduleAndExportUtils.formatWeeks(remaining),
-                updatedAtMillis = System.currentTimeMillis()
+                updatedAtMillis = System.currentTimeMillis(),
+                updatedByDeviceId = getOrCreateDeviceSyncId()
             )
         )
         return false
@@ -285,9 +300,10 @@ class EcutRepository(
             com.example.ui.theme.canonicalCourseKey(it.name, it.teacher) == canonicalKey
         }
         val now = System.currentTimeMillis()
+        val devId = getOrCreateDeviceSyncId()
         for (c in matched) {
             if (c.isManual) {
-                dao.softDeleteCourseById(c.id, now)
+                dao.softDeleteCourseById(c.id, now, devId)
             } else {
                 dao.deleteCourseById(c.id)
             }
@@ -296,7 +312,7 @@ class EcutRepository(
     }
 
     suspend fun deleteCourseById(id: Long) {
-        dao.softDeleteCourseById(id, System.currentTimeMillis())
+        dao.softDeleteCourseById(id, System.currentTimeMillis(), getOrCreateDeviceSyncId())
     }
 
     suspend fun addReminder(reminder: CourseReminderEntity): Long {
@@ -305,7 +321,8 @@ class EcutRepository(
             reminder.copy(
                 syncId = reminder.syncId.ifBlank { java.util.UUID.randomUUID().toString().lowercase() },
                 updatedAtMillis = now,
-                deletedAtMillis = null
+                deletedAtMillis = null,
+                updatedByDeviceId = getOrCreateDeviceSyncId()
             )
         )
     }
@@ -314,17 +331,18 @@ class EcutRepository(
         dao.updateReminder(
             reminder.copy(
                 updatedAtMillis = System.currentTimeMillis(),
-                deletedAtMillis = null
+                deletedAtMillis = null,
+                updatedByDeviceId = getOrCreateDeviceSyncId()
             )
         )
     }
 
     suspend fun toggleReminderDone(id: Long, isDone: Boolean) {
-        dao.updateReminderDone(id, isDone, System.currentTimeMillis())
+        dao.updateReminderDone(id, isDone, System.currentTimeMillis(), getOrCreateDeviceSyncId())
     }
 
     suspend fun deleteReminder(id: Long) {
-        dao.softDeleteReminderById(id, System.currentTimeMillis())
+        dao.softDeleteReminderById(id, System.currentTimeMillis(), getOrCreateDeviceSyncId())
     }
 
     suspend fun replaceAllGrades(grades: List<GradeEntity>) {

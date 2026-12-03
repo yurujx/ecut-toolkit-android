@@ -36,8 +36,8 @@ interface EcutDao {
     @Query("DELETE FROM courses WHERE year = :year AND term = :term")
     suspend fun deleteCoursesForSemester(year: Int, term: Int)
 
-    @Query("UPDATE courses SET deletedAtMillis = :now, updatedAtMillis = :now WHERE year = :year AND term = :term AND isManual = 1 AND deletedAtMillis IS NULL")
-    suspend fun softDeleteManualCoursesForSemester(year: Int, term: Int, now: Long)
+    @Query("UPDATE courses SET deletedAtMillis = :now, updatedAtMillis = :now, updatedByDeviceId = :deviceId WHERE year = :year AND term = :term AND isManual = 1 AND deletedAtMillis IS NULL")
+    suspend fun softDeleteManualCoursesForSemester(year: Int, term: Int, now: Long, deviceId: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCourses(courses: List<CourseEntity>)
@@ -48,8 +48,8 @@ interface EcutDao {
     @Update
     suspend fun updateCourse(course: CourseEntity)
 
-    @Query("UPDATE courses SET deletedAtMillis = :now, updatedAtMillis = :now WHERE id = :id")
-    suspend fun softDeleteCourseById(id: Long, now: Long)
+    @Query("UPDATE courses SET deletedAtMillis = :now, updatedAtMillis = :now, updatedByDeviceId = :deviceId WHERE id = :id")
+    suspend fun softDeleteCourseById(id: Long, now: Long, deviceId: String)
 
     @Query("DELETE FROM courses WHERE id = :id")
     suspend fun deleteCourseById(id: Long)
@@ -67,11 +67,11 @@ interface EcutDao {
     @Update
     suspend fun updateReminder(reminder: CourseReminderEntity)
 
-    @Query("UPDATE course_reminders SET isDone = :isDone, updatedAtMillis = :now WHERE id = :id")
-    suspend fun updateReminderDone(id: Long, isDone: Boolean, now: Long)
+    @Query("UPDATE course_reminders SET isDone = :isDone, updatedAtMillis = :now, updatedByDeviceId = :deviceId WHERE id = :id")
+    suspend fun updateReminderDone(id: Long, isDone: Boolean, now: Long, deviceId: String)
 
-    @Query("UPDATE course_reminders SET deletedAtMillis = :now, updatedAtMillis = :now WHERE id = :id")
-    suspend fun softDeleteReminderById(id: Long, now: Long)
+    @Query("UPDATE course_reminders SET deletedAtMillis = :now, updatedAtMillis = :now, updatedByDeviceId = :deviceId WHERE id = :id")
+    suspend fun softDeleteReminderById(id: Long, now: Long, deviceId: String)
 
     @Query("DELETE FROM course_reminders WHERE id = :id")
     suspend fun deleteReminderById(id: Long)

@@ -19,7 +19,8 @@ data class CourseEntity(
     val isManual: Boolean = false, // true for manually added/imported courses (preserved across re-sync)
     val syncId: String = java.util.UUID.randomUUID().toString().lowercase(),
     val updatedAtMillis: Long = System.currentTimeMillis(),
-    val deletedAtMillis: Long? = null
+    val deletedAtMillis: Long? = null,
+    val updatedByDeviceId: String = ""
 ) {
     val sections: List<Int>
         get() = if (sectionsCsv.isBlank()) emptyList()
@@ -48,7 +49,8 @@ data class CourseReminderEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val syncId: String = java.util.UUID.randomUUID().toString().lowercase(),
     val updatedAtMillis: Long = System.currentTimeMillis(),
-    val deletedAtMillis: Long? = null
+    val deletedAtMillis: Long? = null,
+    val updatedByDeviceId: String = ""
 )
 
 data class PendingScheduleImport(
