@@ -19,8 +19,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Login
@@ -31,6 +35,7 @@ import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material.icons.filled.RateReview
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.School
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -38,6 +43,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -64,6 +70,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.local.NetworkDetectMode
 import com.example.data.local.NetworkRoute
 import com.example.data.local.SessionState
+import com.example.data.sync.CloudSyncUiState
 import com.example.ui.components.LogoutConfirmDialog
 import com.example.ui.theme.ProBlue
 import com.example.ui.theme.ProGreen
@@ -95,6 +102,9 @@ fun MoreScreen(
     pendingPingjiaoCount: Int,
     preClassNotifyEnabled: Boolean,
     preClassLeadMinutes: Int,
+    cloudSyncState: CloudSyncUiState,
+    onOpenCloudSync: () -> Unit,
+    onQuickCloudSync: () -> Unit,
     onSelectDetectMode: (NetworkDetectMode) -> Unit,
     onReprobeNow: () -> Unit,
     onOpenAuthSheet: (String?) -> Unit,
@@ -295,6 +305,140 @@ fun MoreScreen(
                             )
                         }
                     }
+                }
+            }
+        }
+
+        // 1.5 Cross-Platform E2EE Cloud Sync Entry Card
+        item(key = "more_cloud_sync") {
+            val syncAccent = when {
+                cloudSyncState.isSyncing -> ProOrange
+                cloudSyncState.isEnabled -> ProGreen
+                else -> ProBlue
+            }
+            val badgeLabel = when {
+                cloudSyncState.isSyncing -> "同步中"
+                cloudSyncState.isEnabled -> "已开启"
+                else -> "未开启"
+            }
+            val subtitleText = when {
+                cloudSyncState.isSyncing -> "正在双向加密同步云端数据…"
+                !cloudSyncState.lastError.isNullOrBlank() -> cloudSyncState.lastError
+                cloudSyncState.lastSyncMillis > 0L -> "上次同步：${formatCloudSyncTime(cloudSyncState.lastSyncMillis)}"
+                else -> "iOS / Android 端到端加密互通"
+            }
+            val subtitleColor = if (!cloudSyncState.lastError.isNullOrBlank() && !cloudSyncState.isSyncing) {
+                ProRed
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            }
+
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onOpenCloudSync() }
+                    .testTag("more_cloud_sync_card"),
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(syncAccent.copy(alpha = 0.13f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (cloudSyncState.isSyncing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                                color = syncAccent
+                            )
+                        } else {
+                            Icon(
+                                imageVector = when {
+                                    cloudSyncState.isEnabled -> Icons.Default.CloudDone
+                                    else -> Icons.Default.CloudSync
+                                },
+                                contentDescription = "跨端加密云同步",
+                                tint = syncAccent,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "跨端加密云同步",
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (cloudSyncState.isEnabled || cloudSyncState.isSyncing) {
+                                    syncAccent.copy(alpha = 0.14f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                }
+                            ) {
+                                Text(
+                                    text = badgeLabel,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (cloudSyncState.isEnabled || cloudSyncState.isSyncing) {
+                                        syncAccent
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = subtitleText,
+                            fontSize = 11.5.sp,
+                            color = subtitleColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (cloudSyncState.isEnabled && !cloudSyncState.isSyncing) {
+                        IconButton(
+                            onClick = onQuickCloudSync,
+                            modifier = Modifier.testTag("more_cloud_sync_quick_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Sync,
+                                contentDescription = "立即双向同步",
+                                tint = primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "打开云同步设置",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
                 }
             }
         }

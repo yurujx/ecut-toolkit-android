@@ -129,6 +129,7 @@ fun ScheduleScreen(
     courses: List<CourseEntity>,
     reminders: List<CourseReminderEntity>,
     courseColorOverrides: Map<String, Int> = emptyMap(),
+    showWeekend: Boolean = true,
     preClassNotifyEnabled: Boolean,
     preClassLeadMinutes: Int,
     toastMsg: Pair<String, String>?,
@@ -148,7 +149,6 @@ fun ScheduleScreen(
     var editingReminder by remember { mutableStateOf<CourseReminderEntity?>(null) }
     var reminderPresetCourse by remember { mutableStateOf("") }
     var reminderPresetTriggerMillis by remember { mutableStateOf<Long?>(null) }
-    var showWeekend by rememberSaveable { mutableStateOf(true) }
     var inspectedCourse by remember { mutableStateOf<CourseEntity?>(null) }
     var semesterSwitchPrompt by remember { mutableStateOf<SemesterSwitchPrompt?>(null) }
 
@@ -873,7 +873,7 @@ fun ScheduleScreen(
             showWeekend = showWeekend,
             pendingReminderCount = pendingReminders.size,
             preClassNotifyEnabled = preClassNotifyEnabled,
-            onToggleShowWeekend = { showWeekend = it },
+            onToggleShowWeekend = { viewModel.setShowWeekend(it) },
             onAddManualCourse = {
                 showSettingsSheet = false
                 editingCourse = null

@@ -83,7 +83,8 @@ class EcutRepository(
         val defaultFwm = ScheduleAndExportUtils.firstMonday(year, term)
         val fwm = prefs.getString("sch_fwm_${year}_$term", defaultFwm) ?: defaultFwm
         val validFwm = if (fwm.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$"))) fwm else defaultFwm
-        val tw = prefs.getInt("sch_tw_${year}_$term", 18).coerceIn(1, 30)
+        val fallbackWeeks = prefs.getInt("sch_tw_default", 18).coerceIn(1, 30)
+        val tw = prefs.getInt("sch_tw_${year}_$term", fallbackWeeks).coerceIn(1, 30)
         val banner = prefs.getBoolean("sch_banner_${year}_$term", true)
         val prac = prefs.getBoolean("sch_prac_${year}_$term", true)
         return SemesterConfig(
@@ -97,12 +98,30 @@ class EcutRepository(
     }
 
     fun saveSemesterConfig(config: SemesterConfig) {
+        val clampedWeeks = config.totalWeeks.coerceIn(1, 30)
         prefs.edit()
             .putString("sch_fwm_${config.year}_${config.term}", config.firstMonday)
-            .putInt("sch_tw_${config.year}_${config.term}", config.totalWeeks.coerceIn(1, 30))
+            .putInt("sch_tw_${config.year}_${config.term}", clampedWeeks)
+            .putInt("sch_tw_default", clampedWeeks)
             .putBoolean("sch_banner_${config.year}_${config.term}", config.includeBanner)
             .putBoolean("sch_prac_${config.year}_${config.term}", config.includePrac)
             .apply()
+    }
+
+    fun getDefaultTotalWeeks(): Int = prefs.getInt("sch_tw_default", 18).coerceIn(1, 30)
+
+    fun saveDefaultTotalWeeks(weeks: Int) {
+        val clamped = weeks.coerceIn(1, 30)
+        val editor = prefs.edit().putInt("sch_tw_default", clamped)
+        val (curY, curT) = ScheduleAndExportUtils.getCurrentAcademicSemester()
+        editor.putInt("sch_tw_${curY}_$curT", clamped)
+        editor.apply()
+    }
+
+    fun isShowWeekend(): Boolean = prefs.getBoolean("schedule_show_weekend", true)
+
+    fun saveShowWeekend(show: Boolean) {
+        prefs.edit().putBoolean("schedule_show_weekend", show).apply()
     }
 
     fun getStudentName(): String = prefs.getString("student_name", "") ?: ""
@@ -148,6 +167,113 @@ class EcutRepository(
         val obj = JSONObject()
         current.forEach { (k, v) -> obj.put(k, v) }
         prefs.edit().putString("course_color_overrides", obj.toString()).apply()
+    }
+
+    fun replaceCourseColorOverrides(overrides: Map<String, Int>) {
+        val obj = JSONObject()
+        overrides.forEach { (k, v) ->
+            if (k.isNotBlank() && v in 0..9) {
+                obj.put(k, v)
+            }
+        }
+        prefs.edit().putString("course_color_overrides", obj.toString()).apply()
+    }
+
+    fun getAllSavedSemesterFirstMondays(separator: String = "-"): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        val keyRegex = Regex("^sch_fwm_(\\d{4})_(\\d)$")
+        val dateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+        for ((k, v) in prefs.all) {
+            val match = keyRegex.matchEntire(k) ?: continue
+            val dateStr = (v as? String)?.trim() ?: continue
+            if (dateRegex.matches(dateStr)) {
+                val y = match.groupValues[1]
+                val t = match.groupValues[2]
+                result["$y$separator$t"] = dateStr
+            }
+        }
+        return result
+    }
+
+    fun applySyncedSemesterFirstMondays(remoteMap: Map<String, String>): String? {
+        val keyRegex = Regex("^(?:sch_fwm_)?(\\d{4})([_|\\-])(\\d)$")
+        val dateRegex = Regex("^\\d{4}-\\d{2}-\\d{2}$")
+        var detectedSep: String? = null
+        val editor = prefs.edit()
+        for ((rawKey, rawVal) in remoteMap) {
+            val match = keyRegex.matchEntire(rawKey.trim()) ?: continue
+            val dateStr = rawVal.trim()
+            if (!dateRegex.matches(dateStr)) continue
+            val y = match.groupValues[1]
+            val sep = match.groupValues[2]
+            val t = match.groupValues[3]
+            if (detectedSep == null && !rawKey.startsWith("sch_fwm_")) {
+                detectedSep = sep
+            }
+            editor.putString("sch_fwm_${y}_$t", dateStr)
+        }
+        editor.apply()
+        return detectedSep
+    }
+
+    fun getPrefsUpdatedAtMillis(): Long = prefs.getLong("sync_prefs_updated_at_ms", 0L)
+
+    fun getPrefsUpdatedByDeviceId(): String = prefs.getString("sync_prefs_updated_by_dev", "") ?: ""
+
+    fun touchPrefsUpdated() {
+        setPrefsMetadata(System.currentTimeMillis(), getOrCreateDeviceSyncId())
+    }
+
+    fun setPrefsMetadata(updatedAtMillis: Long, deviceId: String) {
+        prefs.edit()
+            .putLong("sync_prefs_updated_at_ms", updatedAtMillis.coerceAtLeast(0L))
+            .putString("sync_prefs_updated_by_dev", deviceId.lowercase())
+            .apply()
+    }
+
+    fun getEduSnapshotUpdatedAtMillis(): Long = prefs.getLong("sync_edu_snapshot_updated_at_ms", 0L)
+
+    fun getEduSnapshotUpdatedByDeviceId(): String = prefs.getString("sync_edu_snapshot_updated_by_dev", "") ?: ""
+
+    fun touchEduSnapshotUpdated() {
+        setEduSnapshotMetadata(System.currentTimeMillis(), getOrCreateDeviceSyncId())
+    }
+
+    fun setEduSnapshotMetadata(updatedAtMillis: Long, deviceId: String) {
+        prefs.edit()
+            .putLong("sync_edu_snapshot_updated_at_ms", updatedAtMillis.coerceAtLeast(0L))
+            .putString("sync_edu_snapshot_updated_by_dev", deviceId.lowercase())
+            .apply()
+    }
+
+    suspend fun exportAllManualCoursesForSync(): List<CourseEntity> =
+        dao.getAllCoursesIncludingDeleted().filter { it.isManual }
+
+    suspend fun applyMergedManualCourses(courses: List<CourseEntity>) {
+        dao.replaceManualCoursesAtomically(courses)
+    }
+
+    suspend fun exportAllRemindersForSync(): List<CourseReminderEntity> =
+        dao.getAllRemindersIncludingDeleted()
+
+    suspend fun applyMergedReminders(reminders: List<CourseReminderEntity>) {
+        dao.replaceAllRemindersAtomically(reminders)
+    }
+
+    suspend fun exportAllOfficialCoursesForSync(): List<CourseEntity> =
+        dao.getAllCoursesIncludingDeleted().filter { !it.isManual && it.deletedAtMillis == null }
+
+    suspend fun exportAllGradesForSync(): List<GradeEntity> =
+        dao.getAllGradesSync()
+
+    suspend fun applyRemoteEduSnapshot(
+        officialCourses: List<CourseEntity>,
+        grades: List<GradeEntity>,
+        updatedAtMillis: Long,
+        updatedByDeviceId: String
+    ) {
+        dao.replaceEduSnapshotAtomically(officialCourses, grades)
+        setEduSnapshotMetadata(updatedAtMillis, updatedByDeviceId)
     }
 
     fun getOrCreateDeviceSyncId(): String {

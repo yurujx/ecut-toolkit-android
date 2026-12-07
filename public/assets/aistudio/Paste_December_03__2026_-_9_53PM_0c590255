@@ -1,0 +1,1006 @@
+Analyzed SyncCrypto.swift:L1-346
+Analyzed SyncClient.swift:L1-570
+Analyzed CloudSyncSheet.swift:L1-188
+Analyzed index.ts:L1-503
+Analyzed MoreView.swift:L218-275
+
+以下是与已上线 Cloudflare Workers（`https://sync.course.ysqgd.top`）及 iOS 端逐字节对齐的全部核心源码，可直接发给 Android 端（AI Studio）按 1:1 协议实现：
+
+---
+
+### 1. 加密派生与 Keychain 存储：[SyncCrypto.swift](file:///Users/admin_yjx/antigravity/Untitled/ios/EcutToolkit/Services/SyncCrypto.swift)
+
+```swift
+import CommonCrypto
+import CryptoKit
+import Foundation
+import Security
+
+enum SyncScope: String, CaseIterable, Codable, Identifiable {
+    case manualCourses = "manual_courses"
+    case reminders = "reminders"
+    case prefs = "prefs"
+    case eduSnapshot = "edu_snapshot"
+
+    var id: String { rawValue }
+
+    var schemaVersion: Int { 1 }
+}
+
+struct SyncEnvelope: Codable, Equatable {
+    let scope: String?
+    let rev: Int?
+    let currentRev: Int?
+    let cipher: String
+    let kdf: String
+    let iterations: Int
+    let salt: String
+    let iv: String
+    let payload: String
+    let schemaVersion: Int?
+    let payloadSha256: String?
+    let updatedAtMillis: Int64?
+}
+
+struct SyncPutResponse: Codable {
+    let scope: String
+    let rev: Int
+    let globalRev: Int
+    let salt: String
+    let payloadSha256: String
+    let updatedAtMillis: Int64
+}
+
+struct SyncMetaScopeInfo: Codable {
+    let rev: Int
+    let sha256: String?
+    let sizeBytes: Int?
+    let updatedByDeviceId: String?
+    let updatedAtMillis: Int64?
+}
+
+struct SyncMetaResponse: Codable {
+    let vaultId: String
+    let exists: Bool
+    let globalRev: Int
+    let kdfSalt: String?
+    let scopes: [String: SyncMetaScopeInfo]
+}
+
+enum SyncCryptoError: LocalizedError {
+    case invalidSecret
+    case invalidSalt
+    case invalidIV
+    case invalidPayload
+    case keyDerivationFailed(Int32)
+    case encryptionFailed
+    case decryptionFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidSecret: return "同步密钥无效"
+        case .invalidSalt: return "KDF Salt 格式无效"
+        case .invalidIV: return "AES-GCM IV 格式无效"
+        case .invalidPayload: return "密文格式无效"
+        case .keyDerivationFailed(let code): return "PBKDF2 密钥派生失败 (\(code))"
+        case .encryptionFailed: return "数据加密失败"
+        case .decryptionFailed: return "解密失败，请核对同步密钥是否一致"
+        }
+    }
+}
+
+enum SyncCrypto {
+    static let cipherName = "aes-256-gcm-v1"
+    static let kdfName = "pbkdf2-hmac-sha256"
+    static let defaultIterations = 200_000
+
+    static func normalizeSecret(_ secret: String) -> String {
+        secret.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func deriveVaultId(secret: String) -> String {
+        let normalized = normalizeSecret(secret)
+        let digest = SHA256.hash(data: Data(("ecut:vault:" + normalized).utf8))
+        return String(hexString(digest).prefix(32))
+    }
+
+    static func deriveAuthToken(secret: String) -> String {
+        let normalized = normalizeSecret(secret)
+        let digest = SHA256.hash(data: Data(("ecut:auth:" + normalized).utf8))
+        return hexString(digest)
+    }
+
+    static func aadData(vaultId: String, scope: SyncScope, schemaVersion: Int) -> Data {
+        Data("ecut_sync_v2|\(vaultId)|\(scope.rawValue)|\(schemaVersion)".utf8)
+    }
+
+    static func generateRandomSaltBase64() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).base64EncodedString()
+    }
+
+    static func generateSyncSecret() -> String {
+        let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789abcdefghijkmnopqrstuvwxyz")
+        var randomBytes = [UInt8](repeating: 0, count: 24)
+        _ = SecRandomCopyBytes(kSecRandomDefault, randomBytes.count, &randomBytes)
+        var groups: [String] = []
+        for g in 0..<4 {
+            var chars: [Character] = []
+            for i in 0..<6 {
+                let idx = Int(randomBytes[g * 6 + i]) % alphabet.count
+                chars.append(alphabet[idx])
+            }
+            groups.append(String(chars))
+        }
+        return "ecut-" + groups.joined(separator: "-")
+    }
+
+    static func deriveEncryptionKey(secret: String, saltData: Data, iterations: Int) throws -> SymmetricKey {
+        let normalized = normalizeSecret(secret)
+        guard !normalized.isEmpty else { throw SyncCryptoError.invalidSecret }
+        guard saltData.count >= 16 else { throw SyncCryptoError.invalidSalt }
+
+        let passwordData = Data(normalized.utf8)
+        var derivedBytes = [UInt8](repeating: 0, count: 32)
+        let status = passwordData.withUnsafeBytes { pwdPtr in
+            saltData.withUnsafeBytes { saltPtr in
+                CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2),
+                    pwdPtr.bindMemory(to: Int8.self).baseAddress,
+                    passwordData.count,
+                    saltPtr.bindMemory(to: UInt8.self).baseAddress,
+                    saltData.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                    UInt32(max(iterations, defaultIterations)),
+                    &derivedBytes,
+                    derivedBytes.count
+                )
+            }
+        }
+        guard status == kCCSuccess else {
+            throw SyncCryptoError.keyDerivationFailed(status)
+        }
+        return SymmetricKey(data: Data(derivedBytes))
+    }
+
+    static func encrypt(
+        plaintext: Data,
+        secret: String,
+        saltBase64: String,
+        vaultId: String,
+        scope: SyncScope,
+        schemaVersion: Int = 1,
+        iterations: Int = defaultIterations
+    ) throws -> SyncEnvelope {
+        guard let saltData = Data(base64Encoded: saltBase64), saltData.count >= 16 else {
+            throw SyncCryptoError.invalidSalt
+        }
+        let key = try deriveEncryptionKey(secret: secret, saltData: saltData, iterations: iterations)
+        let nonce = AES.GCM.Nonce()
+        let aad = aadData(vaultId: vaultId, scope: scope, schemaVersion: schemaVersion)
+
+        let sealed: AES.GCM.SealedBox
+        do {
+            sealed = try AES.GCM.seal(plaintext, using: key, nonce: nonce, authenticating: aad)
+        } catch {
+            throw SyncCryptoError.encryptionFailed
+        }
+
+        var combinedCipherAndTag = Data()
+        combinedCipherAndTag.reserveCapacity(sealed.ciphertext.count + sealed.tag.count)
+        combinedCipherAndTag.append(sealed.ciphertext)
+        combinedCipherAndTag.append(sealed.tag)
+
+        return SyncEnvelope(
+            scope: scope.rawValue,
+            rev: nil,
+            currentRev: nil,
+            cipher: cipherName,
+            kdf: kdfName,
+            iterations: iterations,
+            salt: saltBase64,
+            iv: Data(nonce).base64EncodedString(),
+            payload: combinedCipherAndTag.base64EncodedString(),
+            schemaVersion: schemaVersion,
+            payloadSha256: nil,
+            updatedAtMillis: nil
+        )
+    }
+
+    static func decrypt(
+        envelope: SyncEnvelope,
+        secret: String,
+        vaultId: String,
+        scope: SyncScope
+    ) throws -> Data {
+        guard let saltData = Data(base64Encoded: envelope.salt), saltData.count >= 16 else {
+            throw SyncCryptoError.invalidSalt
+        }
+        guard let ivData = Data(base64Encoded: envelope.iv), ivData.count == 12 else {
+            throw SyncCryptoError.invalidIV
+        }
+        guard let combined = Data(base64Encoded: envelope.payload), combined.count >= 16 else {
+            throw SyncCryptoError.invalidPayload
+        }
+
+        let key = try deriveEncryptionKey(secret: secret, saltData: saltData, iterations: envelope.iterations)
+        let nonce = try AES.GCM.Nonce(data: ivData)
+        let ciphertext = combined.prefix(combined.count - 16)
+        let tag = combined.suffix(16)
+        let schemaVer = envelope.schemaVersion ?? scope.schemaVersion
+        let aad = aadData(vaultId: vaultId, scope: scope, schemaVersion: schemaVer)
+
+        do {
+            let box = try AES.GCM.SealedBox(nonce: nonce, ciphertext: ciphertext, tag: tag)
+            return try AES.GCM.open(box, using: key, authenticating: aad)
+        } catch {
+            throw SyncCryptoError.decryptionFailed
+        }
+    }
+
+    private static func hexString(_ digest: SHA256.Digest) -> String {
+        digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+final class SyncCredentialStore {
+    static let defaultEndpointUrl = "https://sync.course.ysqgd.top"
+
+    private let service = "com.aistudio.ecuttoolkit.sync"
+    private let accountSecret = "ecut_sync_secret"
+
+    private let enabledKey = "ecut_cloud_sync_enabled"
+    private let endpointKey = "ecut_cloud_sync_endpoint"
+    private let saltKey = "ecut_cloud_sync_kdf_salt"
+    private let lastSyncMillisKey = "ecut_cloud_sync_last_millis"
+    private let lastSyncStatusKey = "ecut_cloud_sync_last_status"
+    private let globalRevKey = "ecut_cloud_sync_global_rev"
+
+    var isEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: enabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+
+    var endpointUrl: String {
+        get {
+            let raw = UserDefaults.standard.string(forKey: endpointKey)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return raw.isEmpty ? Self.defaultEndpointUrl : raw
+        }
+        set {
+            let cleaned = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            UserDefaults.standard.set(cleaned.isEmpty ? Self.defaultEndpointUrl : cleaned, forKey: endpointKey)
+        }
+    }
+
+    var kdfSaltBase64: String? {
+        get { UserDefaults.standard.string(forKey: saltKey) }
+        set { UserDefaults.standard.set(newValue, forKey: saltKey) }
+    }
+
+    var lastSyncMillis: Int64 {
+        get { Int64(UserDefaults.standard.integer(forKey: lastSyncMillisKey)) }
+        set { UserDefaults.standard.set(Int(truncatingIfNeeded: newValue), forKey: lastSyncMillisKey) }
+    }
+
+    var lastSyncStatusText: String {
+        get { UserDefaults.standard.string(forKey: lastSyncStatusKey) ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: lastSyncStatusKey) }
+    }
+
+    var globalRev: Int {
+        get { UserDefaults.standard.integer(forKey: globalRevKey) }
+        set { UserDefaults.standard.set(newValue, forKey: globalRevKey) }
+    }
+
+    func scopeRev(_ scope: SyncScope) -> Int {
+        UserDefaults.standard.integer(forKey: "ecut_cloud_sync_rev_\(scope.rawValue)")
+    }
+
+    func setScopeRev(_ scope: SyncScope, rev: Int) {
+        UserDefaults.standard.set(rev, forKey: "ecut_cloud_sync_rev_\(scope.rawValue)")
+    }
+
+    func isScopeDirty(_ scope: SyncScope) -> Bool {
+        UserDefaults.standard.bool(forKey: "ecut_cloud_sync_dirty_\(scope.rawValue)")
+    }
+
+    func setScopeDirty(_ scope: SyncScope, dirty: Bool) {
+        UserDefaults.standard.set(dirty, forKey: "ecut_cloud_sync_dirty_\(scope.rawValue)")
+    }
+
+    func resetSyncCursors() {
+        kdfSaltBase64 = nil
+        globalRev = 0
+        for scope in SyncScope.allCases {
+            setScopeRev(scope, rev: 0)
+            setScopeDirty(scope, dirty: false)
+        }
+    }
+
+    func loadSecret() -> String {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountSecret,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        guard status == errSecSuccess, let data = result as? Data else { return "" }
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    func saveSecret(_ secret: String) {
+        let normalized = SyncCrypto.normalizeSecret(secret)
+        deleteSecret()
+        guard !normalized.isEmpty, let data = normalized.data(using: .utf8) else { return }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountSecret,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        SecItemAdd(query as CFDictionary, nil)
+    }
+
+    func deleteSecret() {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: accountSecret
+        ]
+        SecItemDelete(query as CFDictionary)
+    }
+}
+```
+
+---
+
+### 2. 4-Scope DTO、LWW 合并与 HTTP 客户端：[SyncClient.swift](file:///Users/admin_yjx/antigravity/Untitled/ios/EcutToolkit/Services/SyncClient.swift)
+
+```swift
+import Foundation
+
+// MARK: - Scope Payloads (Decrypted JSON DTOs)
+
+struct SyncCourseDTO: Codable, Equatable {
+    let syncId: String
+    let year: Int
+    let term: Int
+    let name: String
+    let teacher: String
+    let position: String
+    let day: Int?
+    let sectionsCsv: String
+    let weeksCsv: String
+    let weekType: String
+    let originalWeeks: String
+    let isManual: Bool
+    let updatedAtMillis: Int64
+    let deletedAtMillis: Int64?
+    let updatedByDeviceId: String
+    // ...
+}
+
+struct SyncManualCoursesPayload: Codable, Equatable {
+    let schemaVersion: Int
+    let courses: [SyncCourseDTO]
+}
+
+struct SyncReminderDTO: Codable, Equatable {
+    let syncId: String
+    let courseName: String
+    let title: String
+    let note: String
+    let triggerAtMillis: Int64
+    let leadMinutes: Int
+    let isDone: Bool
+    let createdAt: Int64
+    let updatedAtMillis: Int64
+    let deletedAtMillis: Int64?
+    let updatedByDeviceId: String
+}
+
+struct SyncRemindersPayload: Codable, Equatable {
+    let schemaVersion: Int
+    let reminders: [SyncReminderDTO]
+}
+
+struct SyncPrefsPayload: Codable, Equatable {
+    let schemaVersion: Int
+    let updatedAtMillis: Int64
+    let updatedByDeviceId: String
+    let courseColorOverrides: [String: Int]
+    let semesterFirstMondays: [String: String]
+    let totalWeeks: Int
+    let showWeekend: Bool
+    let preClassNotifyEnabled: Bool
+    let preClassLeadMinutes: Int
+}
+
+struct SyncGradeDTO: Codable, Equatable {
+    let semKey: String
+    let semLabel: String
+    let semSort: Int
+    let name: String
+    let pyInitials: String
+    let nature: String
+    let credit: Double
+    let score: String
+    let scoreNum: Double
+    let point: Double
+    let creditPoint: Double
+    let kch: String
+    let khfs: String
+}
+
+struct SyncEduSnapshotPayload: Codable, Equatable {
+    let schemaVersion: Int
+    let updatedAtMillis: Int64
+    let updatedByDeviceId: String
+    let courses: [SyncCourseDTO]
+    let grades: [SyncGradeDTO]
+}
+
+// MARK: - Deterministic LWW + Tie-Breaker Merge
+
+enum SyncMerger {
+    /// Tie-breaker: deletedAtMillis != nil > lexicographically larger updatedByDeviceId.
+    static func shouldPreferCourse(candidate: SyncCourseDTO, over current: SyncCourseDTO) -> Bool {
+        if candidate.updatedAtMillis != current.updatedAtMillis {
+            return candidate.updatedAtMillis > current.updatedAtMillis
+        }
+        let candDeleted = candidate.deletedAtMillis != nil
+        let currDeleted = current.deletedAtMillis != nil
+        if candDeleted != currDeleted {
+            return candDeleted
+        }
+        return candidate.updatedByDeviceId > current.updatedByDeviceId
+    }
+
+    /// Tie-breaker: deletedAtMillis != nil > isDone == true > lexicographically larger updatedByDeviceId.
+    static func shouldPreferReminder(candidate: SyncReminderDTO, over current: SyncReminderDTO) -> Bool {
+        if candidate.updatedAtMillis != current.updatedAtMillis {
+            return candidate.updatedAtMillis > current.updatedAtMillis
+        }
+        let candDeleted = candidate.deletedAtMillis != nil
+        let currDeleted = current.deletedAtMillis != nil
+        if candDeleted != currDeleted {
+            return candDeleted
+        }
+        if candidate.isDone != current.isDone {
+            return candidate.isDone
+        }
+        return candidate.updatedByDeviceId > current.updatedByDeviceId
+    }
+}
+```
+> 请求头：`X-ECUT-Vault-Id: <vaultId>`、`Authorization: Bearer <authToken>`、`If-None-Match`（`GET /v1/sync/meta` 与 `GET /v1/sync/scopes/:scope`）、`If-Match: "<expectedRev>"`（`PUT /v1/sync/scopes/:scope`）。
+
+---
+
+### 3. 云同步设置页 UI：[CloudSyncSheet.swift](file:///Users/admin_yjx/antigravity/Untitled/ios/EcutToolkit/Views/CloudSyncSheet.swift) 与 [MoreView.swift](file:///Users/admin_yjx/antigravity/Untitled/ios/EcutToolkit/Views/MoreView.swift#L220-L275) 入口
+
+```swift
+// MoreView.swift 云同步入口卡片核心结构：
+// 标题："跨端加密云同步" / 状态徽标："已开启" | "未开启"
+// 副标题："iOS / Android 端到端加密互通" 或 "上次同步：<MM-dd HH:mm:ss>"
+
+// CloudSyncSheet.swift 关键配置与交互：
+// 1. 默认服务器地址：https://sync.course.ysqgd.top
+// 2. 同步密钥格式：ecut-XXXXXX-XXXXXX-XXXXXX-XXXXXX（支持生成新密钥、复制密钥、粘贴已有密钥）
+// 3. 操作：保存配置并立即同步 / 立即双向同步 / 暂停云同步（保留本地数据）/ 清空云端加密库并断开同步（DELETE /v1/sync/vault）
+```
+
+---
+
+### 4. Cloudflare Workers 服务端代码：[index.ts](file:///Users/admin_yjx/antigravity/Untitled/sync-worker/src/index.ts)
+
+```typescript
+import { Hono } from "hono";
+import type { Context } from "hono";
+
+export const VALID_SCOPES = ["manual_courses", "reminders", "prefs", "edu_snapshot"] as const;
+export type SyncScope = (typeof VALID_SCOPES)[number];
+
+const MAX_PAYLOAD_BASE64_BYTES = 3 * 1024 * 1024; // ~2.25 MB raw ciphertext
+const MIN_PBKDF2_ITERATIONS = 200_000;
+const VAULT_ID_RE = /^[0-9a-f]{32}$/;
+const AUTH_TOKEN_RE = /^[0-9a-f]{64}$/;
+
+export interface Env {
+  DB: D1Database;
+  BUCKET: R2Bucket;
+}
+
+interface VaultRow {
+  vault_id: string;
+  auth_token_hash: string;
+  kdf_salt: string | null;
+  global_rev: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+interface ScopeRow {
+  vault_id: string;
+  scope: string;
+  rev: number;
+  r2_key: string;
+  payload_sha256: string;
+  size_bytes: number;
+  cipher: string;
+  kdf: string;
+  iterations: number;
+  salt: string;
+  iv: string;
+  schema_version: number;
+  updated_by_device_id: string;
+  updated_at_ms: number;
+}
+
+interface PutEnvelopeBody {
+  cipher?: unknown;
+  kdf?: unknown;
+  iterations?: unknown;
+  salt?: unknown;
+  iv?: unknown;
+  payload?: unknown;
+  schemaVersion?: unknown;
+  clientDeviceId?: unknown;
+}
+
+function isValidScope(s: string): s is SyncScope {
+  return (VALID_SCOPES as readonly string[]).includes(s);
+}
+
+function parseEtagRevision(raw: string | undefined | null): number | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().replace(/^W\//i, "").replace(/^"+|"+$/g, "");
+  if (!/^\d+$/.test(cleaned)) return null;
+  const n = Number(cleaned);
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function isValidBase64(str: string, exactDecodedBytes?: number): boolean {
+  if (!str || str.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(str)) {
+    return false;
+  }
+  try {
+    const bin = atob(str);
+    if (exactDecodedBytes !== undefined && bin.length !== exactDecodedBytes) {
+      return false;
+    }
+    return bin.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function sha256Hex(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function extractAuthCredentials(c: Context<{ Bindings: Env }>): { vaultId: string; authToken: string } | null {
+  const vaultId = (c.req.header("X-ECUT-Vault-Id") ?? "").trim().toLowerCase();
+  const authHeader = (c.req.header("Authorization") ?? "").trim();
+  if (!VAULT_ID_RE.test(vaultId)) return null;
+  const match = /^Bearer\s+([0-9a-fA-F]{64})$/.exec(authHeader);
+  if (!match) return null;
+  const authToken = match[1].toLowerCase();
+  if (!AUTH_TOKEN_RE.test(authToken)) return null;
+  return { vaultId, authToken };
+}
+
+async function buildScopeEnvelopeResponse(env: Env, row: ScopeRow) {
+  const obj = await env.BUCKET.get(row.r2_key);
+  if (!obj) {
+    return null;
+  }
+  const payload = await obj.text();
+  return {
+    scope: row.scope,
+    rev: row.rev,
+    cipher: row.cipher,
+    kdf: row.kdf,
+    iterations: row.iterations,
+    salt: row.salt,
+    iv: row.iv,
+    schemaVersion: row.schema_version,
+    updatedByDeviceId: row.updated_by_device_id,
+    updatedAtMillis: row.updated_at_ms,
+    payloadSha256: row.payload_sha256,
+    payload
+  };
+}
+
+const app = new Hono<{ Bindings: Env }>();
+
+app.get("/health", (c) => {
+  return c.json({
+    ok: true,
+    service: "ecut-toolkit-sync",
+    version: "1.0.0",
+    scopes: VALID_SCOPES
+  });
+});
+
+app.get("/v1/sync/meta", async (c) => {
+  const creds = extractAuthCredentials(c);
+  if (!creds) {
+    return c.json({ error: "INVALID_AUTH_HEADERS" }, 401);
+  }
+  const tokenHash = await sha256Hex(creds.authToken);
+
+  const vault = await c.env.DB.prepare(
+    "SELECT vault_id, auth_token_hash, kdf_salt, global_rev, created_at_ms, updated_at_ms FROM vaults WHERE vault_id = ?"
+  )
+    .bind(creds.vaultId)
+    .first<VaultRow>();
+
+  if (!vault) {
+    const ifNoneMatch = parseEtagRevision(c.req.header("If-None-Match"));
+    if (ifNoneMatch === 0) {
+      return c.body(null, 304, { ETag: '"0"' });
+    }
+    return c.json(
+      {
+        vaultId: creds.vaultId,
+        exists: false,
+        globalRev: 0,
+        kdfSalt: null,
+        scopes: {}
+      },
+      200,
+      { ETag: '"0"' }
+    );
+  }
+
+  if (vault.auth_token_hash !== tokenHash) {
+    return c.json({ error: "UNAUTHORIZED" }, 401);
+  }
+
+  const ifNoneMatch = parseEtagRevision(c.req.header("If-None-Match"));
+  if (ifNoneMatch !== null && ifNoneMatch === vault.global_rev) {
+    return c.body(null, 304, { ETag: `"${vault.global_rev}"` });
+  }
+
+  const rows = await c.env.DB.prepare(
+    "SELECT scope, rev, payload_sha256, size_bytes, updated_by_device_id, updated_at_ms FROM scope_entries WHERE vault_id = ?"
+  )
+    .bind(creds.vaultId)
+    .all<Pick<ScopeRow, "scope" | "rev" | "payload_sha256" | "size_bytes" | "updated_by_device_id" | "updated_at_ms">>();
+
+  const scopes: Record<string, unknown> = {};
+  for (const r of rows.results) {
+    scopes[r.scope] = {
+      rev: r.rev,
+      sha256: r.payload_sha256,
+      sizeBytes: r.size_bytes,
+      updatedByDeviceId: r.updated_by_device_id,
+      updatedAtMillis: r.updated_at_ms
+    };
+  }
+
+  return c.json(
+    {
+      vaultId: creds.vaultId,
+      exists: true,
+      globalRev: vault.global_rev,
+      kdfSalt: vault.kdf_salt,
+      updatedAtMillis: vault.updated_at_ms,
+      scopes
+    },
+    200,
+    { ETag: `"${vault.global_rev}"` }
+  );
+});
+
+app.get("/v1/sync/scopes/:scope", async (c) => {
+  const scope = c.req.param("scope");
+  if (!isValidScope(scope)) {
+    return c.json({ error: "INVALID_SCOPE" }, 400);
+  }
+
+  const creds = extractAuthCredentials(c);
+  if (!creds) {
+    return c.json({ error: "INVALID_AUTH_HEADERS" }, 401);
+  }
+  const tokenHash = await sha256Hex(creds.authToken);
+
+  const vault = await c.env.DB.prepare(
+    "SELECT vault_id, auth_token_hash, kdf_salt, global_rev FROM vaults WHERE vault_id = ?"
+  )
+    .bind(creds.vaultId)
+    .first<VaultRow>();
+
+  if (!vault) {
+    return c.json({ error: "SCOPE_NOT_FOUND", scope, rev: 0 }, 404);
+  }
+  if (vault.auth_token_hash !== tokenHash) {
+    return c.json({ error: "UNAUTHORIZED" }, 401);
+  }
+
+  const row = await c.env.DB.prepare(
+    "SELECT * FROM scope_entries WHERE vault_id = ? AND scope = ?"
+  )
+    .bind(creds.vaultId, scope)
+    .first<ScopeRow>();
+
+  if (!row) {
+    return c.json({ error: "SCOPE_NOT_FOUND", scope, rev: 0, kdfSalt: vault.kdf_salt }, 404);
+  }
+
+  const ifNoneMatch = parseEtagRevision(c.req.header("If-None-Match"));
+  if (ifNoneMatch !== null && ifNoneMatch === row.rev) {
+    return c.body(null, 304, { ETag: `"${row.rev}"` });
+  }
+
+  const envelope = await buildScopeEnvelopeResponse(c.env, row);
+  if (!envelope) {
+    return c.json({ error: "BLOB_MISSING", scope, rev: row.rev }, 500);
+  }
+
+  return c.json(envelope, 200, { ETag: `"${row.rev}"` });
+});
+
+app.put("/v1/sync/scopes/:scope", async (c) => {
+  const scope = c.req.param("scope");
+  if (!isValidScope(scope)) {
+    return c.json({ error: "INVALID_SCOPE" }, 400);
+  }
+
+  const creds = extractAuthCredentials(c);
+  if (!creds) {
+    return c.json({ error: "INVALID_AUTH_HEADERS" }, 401);
+  }
+  const expectedRev = parseEtagRevision(c.req.header("If-Match"));
+  if (expectedRev === null) {
+    return c.json({ error: "MISSING_OR_INVALID_IF_MATCH" }, 428);
+  }
+
+  let body: PutEnvelopeBody;
+  try {
+    body = await c.req.json<PutEnvelopeBody>();
+  } catch {
+    return c.json({ error: "INVALID_JSON_BODY" }, 400);
+  }
+
+  const cipher = typeof body.cipher === "string" ? body.cipher.trim() : "";
+  const kdf = typeof body.kdf === "string" ? body.kdf.trim() : "";
+  const iterations = typeof body.iterations === "number" ? Math.trunc(body.iterations) : 0;
+  const salt = typeof body.salt === "string" ? body.salt.trim() : "";
+  const iv = typeof body.iv === "string" ? body.iv.trim() : "";
+  const payload = typeof body.payload === "string" ? body.payload.trim() : "";
+  const schemaVersion = typeof body.schemaVersion === "number" ? Math.trunc(body.schemaVersion) : 2;
+  const clientDeviceId =
+    typeof body.clientDeviceId === "string" ? body.clientDeviceId.trim().toLowerCase().slice(0, 64) : "";
+
+  if (cipher !== "aes-256-gcm-v1" || kdf !== "pbkdf2-hmac-sha256" || iterations < MIN_PBKDF2_ITERATIONS) {
+    return c.json({ error: "UNSUPPORTED_CRYPTO_PARAMS" }, 400);
+  }
+  if (!isValidBase64(salt, 16) || !isValidBase64(iv, 12) || !isValidBase64(payload)) {
+    return c.json({ error: "INVALID_ENVELOPE_ENCODING" }, 400);
+  }
+  if (payload.length > MAX_PAYLOAD_BASE64_BYTES) {
+    return c.json({ error: "PAYLOAD_TOO_LARGE" }, 413);
+  }
+
+  const tokenHash = await sha256Hex(creds.authToken);
+  const nowMs = Date.now();
+
+  let vault = await c.env.DB.prepare(
+    "SELECT vault_id, auth_token_hash, kdf_salt, global_rev FROM vaults WHERE vault_id = ?"
+  )
+    .bind(creds.vaultId)
+    .first<VaultRow>();
+
+  if (!vault) {
+    if (expectedRev !== 0) {
+      return c.json({ error: "VAULT_NOT_FOUND", currentRev: 0 }, 404);
+    }
+    await c.env.DB.prepare(
+      "INSERT INTO vaults (vault_id, auth_token_hash, kdf_salt, global_rev, created_at_ms, updated_at_ms) VALUES (?, ?, ?, 0, ?, ?) ON CONFLICT(vault_id) DO NOTHING"
+    )
+      .bind(creds.vaultId, tokenHash, salt, nowMs, nowMs)
+      .run();
+
+    vault = await c.env.DB.prepare(
+      "SELECT vault_id, auth_token_hash, kdf_salt, global_rev FROM vaults WHERE vault_id = ?"
+    )
+      .bind(creds.vaultId)
+      .first<VaultRow>();
+    if (!vault) {
+      return c.json({ error: "VAULT_INIT_FAILED" }, 500);
+    }
+  }
+
+  if (vault.auth_token_hash !== tokenHash) {
+    return c.json({ error: "UNAUTHORIZED" }, 401);
+  }
+
+  const existing = await c.env.DB.prepare(
+    "SELECT * FROM scope_entries WHERE vault_id = ? AND scope = ?"
+  )
+    .bind(creds.vaultId, scope)
+    .first<ScopeRow>();
+
+  const currentRev = existing?.rev ?? 0;
+  if (expectedRev !== currentRev) {
+    if (existing) {
+      const latestEnvelope = await buildScopeEnvelopeResponse(c.env, existing);
+      return c.json(
+        {
+          error: "CONFLICT",
+          currentRev,
+          ...(latestEnvelope ?? {})
+        },
+        409,
+        { ETag: `"${currentRev}"` }
+      );
+    }
+    return c.json({ error: "CONFLICT", currentRev: 0 }, 409, { ETag: '"0"' });
+  }
+
+  const nextRev = currentRev + 1;
+  const payloadSha256 = await sha256Hex(payload);
+  const newR2Key = `${creds.vaultId}/${scope}.v${nextRev}.${crypto.randomUUID()}.enc`;
+
+  await c.env.BUCKET.put(newR2Key, payload, {
+    httpMetadata: { contentType: "text/plain; charset=utf-8" }
+  });
+
+  let committed = false;
+  if (expectedRev === 0) {
+    const res = await c.env.DB.prepare(
+      `INSERT INTO scope_entries (
+         vault_id, scope, rev, r2_key, payload_sha256, size_bytes,
+         cipher, kdf, iterations, salt, iv, schema_version, updated_by_device_id, updated_at_ms
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(vault_id, scope) DO NOTHING`
+    )
+      .bind(
+        creds.vaultId,
+        scope,
+        nextRev,
+        newR2Key,
+        payloadSha256,
+        payload.length,
+        cipher,
+        kdf,
+        iterations,
+        salt,
+        iv,
+        schemaVersion,
+        clientDeviceId,
+        nowMs
+      )
+      .run();
+    committed = (res.meta.changes ?? 0) === 1;
+  } else {
+    const res = await c.env.DB.prepare(
+      `UPDATE scope_entries
+       SET rev = ?, r2_key = ?, payload_sha256 = ?, size_bytes = ?,
+           cipher = ?, kdf = ?, iterations = ?, salt = ?, iv = ?,
+           schema_version = ?, updated_by_device_id = ?, updated_at_ms = ?
+       WHERE vault_id = ? AND scope = ? AND rev = ?`
+    )
+      .bind(
+        nextRev,
+        newR2Key,
+        payloadSha256,
+        payload.length,
+        cipher,
+        kdf,
+        iterations,
+        salt,
+        iv,
+        schemaVersion,
+        clientDeviceId,
+        nowMs,
+        creds.vaultId,
+        scope,
+        expectedRev
+      )
+      .run();
+    committed = (res.meta.changes ?? 0) === 1;
+  }
+
+  if (!committed) {
+    c.executionCtx.waitUntil(c.env.BUCKET.delete(newR2Key));
+    const winner = await c.env.DB.prepare(
+      "SELECT * FROM scope_entries WHERE vault_id = ? AND scope = ?"
+    )
+      .bind(creds.vaultId, scope)
+      .first<ScopeRow>();
+    if (winner) {
+      const latestEnvelope = await buildScopeEnvelopeResponse(c.env, winner);
+      return c.json(
+        {
+          error: "CONFLICT",
+          currentRev: winner.rev,
+          ...(latestEnvelope ?? {})
+        },
+        409,
+        { ETag: `"${winner.rev}"` }
+      );
+    }
+    return c.json({ error: "CONFLICT", currentRev: 0 }, 409);
+  }
+
+  await c.env.DB.prepare(
+    "UPDATE vaults SET global_rev = global_rev + 1, kdf_salt = COALESCE(kdf_salt, ?), updated_at_ms = ? WHERE vault_id = ?"
+  )
+    .bind(salt, nowMs, creds.vaultId)
+    .run();
+
+  if (existing?.r2_key && existing.r2_key !== newR2Key) {
+    c.executionCtx.waitUntil(c.env.BUCKET.delete(existing.r2_key));
+  }
+
+  const updatedVault = await c.env.DB.prepare("SELECT global_rev, kdf_salt FROM vaults WHERE vault_id = ?")
+    .bind(creds.vaultId)
+    .first<{ global_rev: number; kdf_salt: string | null }>();
+
+  return c.json(
+    {
+      scope,
+      rev: nextRev,
+      globalRev: updatedVault?.global_rev ?? nextRev,
+      salt: updatedVault?.kdf_salt ?? salt,
+      payloadSha256,
+      updatedAtMillis: nowMs
+    },
+    200,
+    { ETag: `"${nextRev}"` }
+  );
+});
+
+app.delete("/v1/sync/vault", async (c) => {
+  const creds = extractAuthCredentials(c);
+  if (!creds) {
+    return c.json({ error: "INVALID_AUTH_HEADERS" }, 401);
+  }
+  const tokenHash = await sha256Hex(creds.authToken);
+
+  const vault = await c.env.DB.prepare(
+    "SELECT vault_id, auth_token_hash FROM vaults WHERE vault_id = ?"
+  )
+    .bind(creds.vaultId)
+    .first<VaultRow>();
+
+  if (!vault) {
+    return c.json({ deleted: true, vaultId: creds.vaultId });
+  }
+  if (vault.auth_token_hash !== tokenHash) {
+    return c.json({ error: "UNAUTHORIZED" }, 401);
+  }
+
+  const rows = await c.env.DB.prepare(
+    "SELECT r2_key FROM scope_entries WHERE vault_id = ?"
+  )
+    .bind(creds.vaultId)
+    .all<{ r2_key: string }>();
+
+  const keys = rows.results.map((r) => r.r2_key).filter(Boolean);
+  if (keys.length > 0) {
+    await Promise.all(keys.map((k) => c.env.BUCKET.delete(k)));
+  }
+
+  await c.env.DB.prepare("DELETE FROM scope_entries WHERE vault_id = ?").bind(creds.vaultId).run();
+  await c.env.DB.prepare("DELETE FROM vaults WHERE vault_id = ?").bind(creds.vaultId).run();
+
+  return c.json({ deleted: true, vaultId: creds.vaultId });
+});
+
+export default app;
+```

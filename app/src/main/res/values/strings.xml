@@ -13,4 +13,8 @@
     <string name="auth_login">统一认证</string>
     <string name="export_ics">导出 ICS 日历</string>
     <string name="export_excel">导出 Excel</string>
+    <string name="cloud_sync_title">跨端加密云同步</string>
+    <string name="cloud_sync_subtitle_default">iOS / Android 端到端加密互通</string>
+    <string name="cloud_sync_status_enabled">已开启</string>
+    <string name="cloud_sync_status_disabled">未开启</string>
 </resources>

@@ -31,6 +31,11 @@ import com.example.data.local.SemesterOption
 import com.example.data.local.SessionState
 import com.example.data.local.TerminalLog
 import com.example.data.local.TranscriptPdfState
+import com.example.data.sync.CloudSyncCoordinator
+import com.example.data.sync.CloudSyncStore
+import com.example.data.sync.CloudSyncUiState
+import com.example.data.sync.SyncCrypto
+import com.example.data.sync.SyncScope
 import com.example.ui.theme.canonicalCourseKey
 import com.example.util.NetworkAutoDetector
 import com.example.util.NotificationScheduler
@@ -61,6 +66,9 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     val repository = EcutRepository(database.ecutDao(), application)
     private val networkDetector = NetworkAutoDetector(application)
     private val credentialStore = SecureCredentialStore(application)
+    private val cloudSyncStore = CloudSyncStore(application)
+    private val cloudSyncCoordinator = CloudSyncCoordinator(repository, cloudSyncStore)
+    private var cloudSyncDebounceJob: Job? = null
 
     // 1. Network Route, 172 Auto-Probe, Secure Credentials & Live Session State
     private val _networkDetectMode = MutableStateFlow(repository.getNetworkDetectMode())
@@ -172,6 +180,12 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _courseColorOverrides = MutableStateFlow(repository.getCourseColorOverrides())
     val courseColorOverrides: StateFlow<Map<String, Int>> = _courseColorOverrides.asStateFlow()
+
+    private val _showWeekend = MutableStateFlow(repository.isShowWeekend())
+    val showWeekend: StateFlow<Boolean> = _showWeekend.asStateFlow()
+
+    private val _cloudSyncState = MutableStateFlow(buildCloudSyncUiState())
+    val cloudSyncState: StateFlow<CloudSyncUiState> = _cloudSyncState.asStateFlow()
 
     private val _pendingScheduleImport = MutableStateFlow<PendingScheduleImport?>(null)
     val pendingScheduleImport: StateFlow<PendingScheduleImport?> = _pendingScheduleImport.asStateFlow()
@@ -391,6 +405,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                     val latestName = repository.getStudentName()
                     if (latestName.isNotBlank()) _studentName.value = latestName
                     repository.replaceSemesterCourses(year, term, parsed)
+                    repository.touchEduSnapshotUpdated()
+                    markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
                     if (parsed.isNotEmpty() && (_selectedYear.value != year || _selectedTerm.value != term)) {
                         _selectedYear.value = year
                         _selectedTerm.value = term
@@ -424,6 +440,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                     if (latestName.isNotBlank()) _studentName.value = latestName
                     if (parsed.isNotEmpty()) {
                         repository.replaceAllGrades(parsed)
+                        repository.touchEduSnapshotUpdated()
+                        markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
                         syncedGradeCount = parsed.size
                         _sessionState.value = SessionState.LIVE_JWGLXT
                         updateSyncBanner()
@@ -595,6 +613,10 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                 repository.purgeExpiredTombstones(60)
             } catch (_: Exception) {
             }
+            if (cloudSyncStore.isEnabled && cloudSyncStore.loadSecret().isNotBlank()) {
+                delay(1200L)
+                triggerCloudSyncNow(force = false, silent = true)
+            }
         }
 
         // Cold-start AUTO probe runs ONCE per launch (no mid-session listener overriding session switches)
@@ -660,6 +682,7 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         autoDismissAuthSheetJob?.cancel()
         grabberJob?.cancel()
         countdownJob?.cancel()
+        cloudSyncDebounceJob?.cancel()
         webEngine.destroy()
     }
 
@@ -1156,6 +1179,15 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     fun setCourseColorOverride(canonicalKey: String, colorIndex: Int?) {
         repository.setCourseColorOverride(canonicalKey, colorIndex)
         _courseColorOverrides.value = repository.getCourseColorOverrides()
+        repository.touchPrefsUpdated()
+        markCloudScopeDirty(SyncScope.PREFS)
+    }
+
+    fun setShowWeekend(show: Boolean) {
+        _showWeekend.value = show
+        repository.saveShowWeekend(show)
+        repository.touchPrefsUpdated()
+        markCloudScopeDirty(SyncScope.PREFS)
     }
 
     /**
@@ -1192,6 +1224,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _semesterConfig.value.copy(firstMonday = formatted)
         _semesterConfig.value = updated
         repository.saveSemesterConfig(updated)
+        repository.touchPrefsUpdated()
+        markCloudScopeDirty(SyncScope.PREFS)
         val wkStatus = ScheduleAndExportUtils.getWeekStatus(updated.firstMonday, updated.totalWeeks)
         _previewWeek.value = wkStatus.week
         if (aligned) {
@@ -1215,6 +1249,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _semesterConfig.value.copy(firstMonday = dateStr)
         _semesterConfig.value = updated
         repository.saveSemesterConfig(updated)
+        repository.touchPrefsUpdated()
+        markCloudScopeDirty(SyncScope.PREFS)
     }
 
     fun updateTotalWeeks(delta: Int) {
@@ -1222,6 +1258,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _semesterConfig.value.copy(totalWeeks = next)
         _semesterConfig.value = updated
         repository.saveSemesterConfig(updated)
+        repository.touchPrefsUpdated()
+        markCloudScopeDirty(SyncScope.PREFS)
         if (_previewWeek.value > next) _previewWeek.value = next
     }
 
@@ -1389,6 +1427,12 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
             } else {
                 repository.insertManualCourse(entity)
             }
+            if (entity.isManual) {
+                markCloudScopeDirty(SyncScope.MANUAL_COURSES)
+            } else {
+                repository.touchEduSnapshotUpdated()
+                markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+            }
             showScheduleToast("ok", if (existingId == 0L) "已手动添加课程「$cleanName」" else "已更新课程「$cleanName」")
         }
     }
@@ -1396,6 +1440,12 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteCourse(course: CourseEntity) {
         viewModelScope.launch {
             repository.deleteCourse(course)
+            if (course.isManual) {
+                markCloudScopeDirty(SyncScope.MANUAL_COURSES)
+            } else {
+                repository.touchEduSnapshotUpdated()
+                markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+            }
             showScheduleToast("ok", "已删除「${course.cleanName}」本时段全部周次")
         }
     }
@@ -1403,6 +1453,12 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteCourseSingleWeek(course: CourseEntity, week: Int) {
         viewModelScope.launch {
             val removedEntire = repository.deleteCourseSingleWeek(course, week)
+            if (course.isManual) {
+                markCloudScopeDirty(SyncScope.MANUAL_COURSES)
+            } else {
+                repository.touchEduSnapshotUpdated()
+                markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+            }
             showScheduleToast(
                 "ok",
                 if (removedEntire) "已删除「${course.cleanName}」" else "已移除「${course.cleanName}」第${week}周排课"
@@ -1414,6 +1470,11 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val key = canonicalCourseKey(course.name, course.teacher)
             val count = repository.deleteAllMatchingCourses(course.year, course.term, key)
+            markCloudScopeDirty(SyncScope.MANUAL_COURSES)
+            if (!course.isManual) {
+                repository.touchEduSnapshotUpdated()
+                markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+            }
             showScheduleToast("ok", "已删除「${course.cleanName}」共 $count 个排课时段")
         }
     }
@@ -1536,6 +1597,11 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
             }
             val modeTxt = if (pending.replaceExisting) "已覆盖导入" else "已合并导入"
             val skipTxt = if (skipped > 0) "（跳过 $skipped 门重复）" else ""
+            markCloudScopeDirty(SyncScope.MANUAL_COURSES)
+            if (pending.courses.any { !it.isManual }) {
+                repository.touchEduSnapshotUpdated()
+                markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+            }
             showScheduleToast("ok", "$modeTxt $inserted 门课程$skipTxt")
         }
     }
@@ -1548,6 +1614,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     fun setPreClassNotifyEnabled(enabled: Boolean) {
         _preClassNotifyEnabled.value = enabled
         repository.savePreClassNotifyEnabled(enabled)
+        repository.touchPrefsUpdated()
+        markCloudScopeDirty(SyncScope.PREFS)
         val count = NotificationScheduler.reschedulePreClassReminders(
             context = getApplication(),
             courses = currentSemesterCourses.value,
@@ -1569,6 +1637,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         val clamped = minutes.coerceIn(5, 60)
         _preClassLeadMinutes.value = clamped
         repository.savePreClassLeadMinutes(clamped)
+        repository.touchPrefsUpdated()
+        markCloudScopeDirty(SyncScope.PREFS)
         if (_preClassNotifyEnabled.value) {
             val count = NotificationScheduler.reschedulePreClassReminders(
                 context = getApplication(),
@@ -1604,6 +1674,7 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                     isDone = false
                 )
             )
+            markCloudScopeDirty(SyncScope.REMINDERS)
             showScheduleToast("ok", "已设置系统提醒「$cleanTitle」")
         }
     }
@@ -1631,6 +1702,7 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                     leadMinutes = leadMinutes.coerceIn(0, 1440)
                 )
             )
+            markCloudScopeDirty(SyncScope.REMINDERS)
             showScheduleToast("ok", "已更新提醒「$cleanTitle」")
         }
     }
@@ -1638,18 +1710,21 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     fun setReminderDone(reminder: CourseReminderEntity, done: Boolean) {
         viewModelScope.launch {
             repository.toggleReminderDone(reminder.id, done)
+            markCloudScopeDirty(SyncScope.REMINDERS)
         }
     }
 
     fun toggleReminderDone(reminder: CourseReminderEntity) {
         viewModelScope.launch {
             repository.toggleReminderDone(reminder.id, !reminder.isDone)
+            markCloudScopeDirty(SyncScope.REMINDERS)
         }
     }
 
     fun deleteReminder(reminder: CourseReminderEntity) {
         viewModelScope.launch {
             repository.deleteReminder(reminder.id)
+            markCloudScopeDirty(SyncScope.REMINDERS)
             showScheduleToast("ok", "已删除提醒「${reminder.title}」")
         }
     }
@@ -2352,5 +2427,160 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             openAuthWebView(_networkRoute.value.portalUrl)
         }
+    }
+
+    // --- Cross-Platform E2EE Cloud Sync (iOS <-> Android via Cloudflare Workers) ---
+
+    private fun buildCloudSyncUiState(
+        isSyncing: Boolean = false,
+        isDeletingVault: Boolean = false,
+        lastError: String? = null
+    ): CloudSyncUiState {
+        val secret = cloudSyncStore.loadSecret()
+        val hasSecret = secret.isNotBlank()
+        val vaultPreview = if (hasSecret) SyncCrypto.deriveVaultId(secret).take(8) else ""
+        return CloudSyncUiState(
+            isEnabled = cloudSyncStore.isEnabled && hasSecret,
+            isSyncing = isSyncing,
+            isDeletingVault = isDeletingVault,
+            endpointUrl = cloudSyncStore.endpointUrl,
+            hasSecret = hasSecret,
+            vaultIdPreview = vaultPreview,
+            lastSyncMillis = cloudSyncStore.lastSyncMillis,
+            lastSyncStatusText = cloudSyncStore.lastSyncStatusText,
+            lastError = lastError,
+            globalRev = cloudSyncStore.globalRev,
+            scopeRevs = cloudSyncStore.allScopeRevs()
+        )
+    }
+
+    fun loadSavedCloudSyncSecret(): String = cloudSyncStore.loadSecret()
+
+    fun generateNewCloudSyncSecret(): String = SyncCrypto.generateSyncSecret()
+
+    private fun markCloudScopeDirty(scope: SyncScope) {
+        cloudSyncStore.setScopeDirty(scope, true)
+        if (!cloudSyncStore.isEnabled || cloudSyncStore.loadSecret().isBlank()) return
+        cloudSyncDebounceJob?.cancel()
+        cloudSyncDebounceJob = viewModelScope.launch {
+            delay(2500L)
+            triggerCloudSyncNow(force = false, silent = true)
+        }
+    }
+
+    fun saveCloudSyncConfigAndSync(endpointUrl: String, secret: String) {
+        val normalizedSecret = SyncCrypto.normalizeSecret(secret)
+        if (normalizedSecret.length < 8) {
+            val msg = "同步密钥至少需要 8 个字符，建议使用「生成新密钥」"
+            _cloudSyncState.value = buildCloudSyncUiState(lastError = msg)
+            showGlobalToast("warn", msg)
+            return
+        }
+        val validatedUrl = SyncCrypto.validateAndNormalizeEndpoint(endpointUrl).getOrElse { err ->
+            val msg = err.message ?: "同步服务器地址无效"
+            _cloudSyncState.value = buildCloudSyncUiState(lastError = msg)
+            showGlobalToast("err", msg)
+            return
+        }
+
+        val previousSecret = cloudSyncStore.loadSecret()
+        val previousEndpoint = cloudSyncStore.endpointUrl
+        val configChanged = previousSecret != normalizedSecret || previousEndpoint != validatedUrl
+
+        val saved = cloudSyncStore.saveSecret(normalizedSecret)
+        if (!saved) {
+            val msg = "系统安全密钥库写入失败，请重试"
+            _cloudSyncState.value = buildCloudSyncUiState(lastError = msg)
+            showGlobalToast("err", msg)
+            return
+        }
+        cloudSyncStore.endpointUrl = validatedUrl
+        cloudSyncStore.isEnabled = true
+        if (configChanged) {
+            cloudSyncStore.resetSyncCursors()
+            cloudSyncStore.markAllScopesDirty()
+        }
+        _cloudSyncState.value = buildCloudSyncUiState(lastError = null)
+        triggerCloudSyncNow(force = true, silent = false)
+    }
+
+    fun triggerCloudSyncNow(force: Boolean = true, silent: Boolean = false) {
+        if (_cloudSyncState.value.isSyncing || _cloudSyncState.value.isDeletingVault) return
+        if (!cloudSyncStore.isEnabled || cloudSyncStore.loadSecret().isBlank()) {
+            if (!silent) {
+                showGlobalToast("warn", "请先配置同步密钥并开启云同步")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _cloudSyncState.value = buildCloudSyncUiState(isSyncing = true, lastError = null)
+            try {
+                val summary = cloudSyncCoordinator.syncAll(force = force)
+                if (summary.prefsApplied) {
+                    applySyncedPrefsToStateFlows()
+                }
+                _cloudSyncState.value = buildCloudSyncUiState(isSyncing = false, lastError = null)
+                if (!silent) {
+                    showGlobalToast("ok", "云同步完成：${summary.statusText}")
+                }
+            } catch (e: Exception) {
+                val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "云同步失败，请检查网络连接"
+                _cloudSyncState.value = buildCloudSyncUiState(isSyncing = false, lastError = errMsg)
+                if (!silent) {
+                    showGlobalToast("err", errMsg)
+                }
+            }
+        }
+    }
+
+    fun pauseCloudSync() {
+        cloudSyncDebounceJob?.cancel()
+        cloudSyncStore.isEnabled = false
+        SyncCrypto.clearKeyCache()
+        _cloudSyncState.value = buildCloudSyncUiState(lastError = null)
+        showGlobalToast("ok", "已暂停跨端云同步（本地数据与密钥已保留）")
+    }
+
+    fun deleteCloudVaultAndDisconnect() {
+        if (_cloudSyncState.value.isSyncing || _cloudSyncState.value.isDeletingVault) return
+        viewModelScope.launch {
+            _cloudSyncState.value = buildCloudSyncUiState(isDeletingVault = true, lastError = null)
+            try {
+                cloudSyncDebounceJob?.cancel()
+                cloudSyncCoordinator.deleteRemoteVault()
+                cloudSyncStore.isEnabled = false
+                cloudSyncStore.deleteSecret()
+                cloudSyncStore.resetSyncCursors()
+                cloudSyncStore.lastSyncMillis = 0L
+                cloudSyncStore.lastSyncStatusText = ""
+                _cloudSyncState.value = buildCloudSyncUiState(isDeletingVault = false, lastError = null)
+                showGlobalToast("ok", "已清空云端加密库并断开同步（本地课表与成绩已保留）")
+            } catch (e: Exception) {
+                val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "清空云端加密库失败，请检查网络"
+                _cloudSyncState.value = buildCloudSyncUiState(isDeletingVault = false, lastError = errMsg)
+                showGlobalToast("err", errMsg)
+            }
+        }
+    }
+
+    private fun applySyncedPrefsToStateFlows() {
+        _courseColorOverrides.value = repository.getCourseColorOverrides()
+        _showWeekend.value = repository.isShowWeekend()
+        val updatedCfg = repository.getSemesterConfig(_selectedYear.value, _selectedTerm.value)
+        _semesterConfig.value = updatedCfg
+        val wkStatus = ScheduleAndExportUtils.getWeekStatus(updatedCfg.firstMonday, updatedCfg.totalWeeks)
+        _previewWeek.value = wkStatus.week
+
+        val notifyEnabled = repository.isPreClassNotifyEnabled()
+        val leadMins = repository.getPreClassLeadMinutes()
+        _preClassNotifyEnabled.value = notifyEnabled
+        _preClassLeadMinutes.value = leadMins
+        NotificationScheduler.reschedulePreClassReminders(
+            context = getApplication(),
+            courses = currentSemesterCourses.value,
+            config = updatedCfg,
+            enabled = notifyEnabled,
+            leadMinutes = leadMins
+        )
     }
 }

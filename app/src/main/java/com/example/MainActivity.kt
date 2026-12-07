@@ -59,6 +59,7 @@ import com.example.ui.components.ConfettiOverlay
 import com.example.ui.components.FloatingToastPill
 import com.example.ui.components.TopSessionAndNetworkBar
 import com.example.ui.screens.AuthWebViewHost
+import com.example.ui.screens.CloudSyncSheet
 import com.example.ui.screens.EmptyClassroomScreen
 import com.example.ui.screens.GrabberScreen
 import com.example.ui.screens.GradeScreen
@@ -146,6 +147,7 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
     var gradeSubTab by rememberSaveable { mutableIntStateOf(0) } // 0 = 成绩单, 1 = 学业进度
     var activeToolScreen by rememberSaveable { mutableStateOf<String?>(null) } // "grabber" | "pingjiao"
     var showAccountHub by remember { mutableStateOf(false) }
+    var showCloudSyncSheet by remember { mutableStateOf(false) }
     var pendingNotifyAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -208,6 +210,8 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
     val preClassNotifyEnabled by viewModel.preClassNotifyEnabled.collectAsStateWithLifecycle()
     val preClassLeadMinutes by viewModel.preClassLeadMinutes.collectAsStateWithLifecycle()
     val courseColorOverrides by viewModel.courseColorOverrides.collectAsStateWithLifecycle()
+    val showWeekend by viewModel.showWeekend.collectAsStateWithLifecycle()
+    val cloudSyncState by viewModel.cloudSyncState.collectAsStateWithLifecycle()
     val pendingScheduleImport by viewModel.pendingScheduleImport.collectAsStateWithLifecycle()
     val scheduleToast by viewModel.scheduleToast.collectAsStateWithLifecycle()
 
@@ -352,6 +356,7 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
                             courses = semesterCourses,
                             reminders = allReminders,
                             courseColorOverrides = courseColorOverrides,
+                            showWeekend = showWeekend,
                             preClassNotifyEnabled = preClassNotifyEnabled,
                             preClassLeadMinutes = preClassLeadMinutes,
                             toastMsg = scheduleToast,
@@ -409,6 +414,9 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
                             pendingPingjiaoCount = pendingPjCount,
                             preClassNotifyEnabled = preClassNotifyEnabled,
                             preClassLeadMinutes = preClassLeadMinutes,
+                            cloudSyncState = cloudSyncState,
+                            onOpenCloudSync = { showCloudSyncSheet = true },
+                            onQuickCloudSync = { viewModel.triggerCloudSyncNow(force = true, silent = false) },
                             onSelectDetectMode = { viewModel.setNetworkDetectMode(it) },
                             onReprobeNow = { viewModel.reprobeNetworkNow(silent = false) },
                             onOpenAuthSheet = { url -> viewModel.openAuthWebView(url) },
@@ -502,6 +510,22 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
                     onSelectLeadMinutes = { viewModel.setPreClassLeadMinutes(it) },
                     onOpenSsoApp = { appId, hash -> viewModel.openSsoShortcut(appId, hash) },
                     onDismiss = { showAccountHub = false }
+                )
+            }
+
+            // Cross-Platform E2EE Cloud Sync Configuration Sheet
+            if (showCloudSyncSheet) {
+                val initialSecret = remember(showCloudSyncSheet) { viewModel.loadSavedCloudSyncSecret() }
+                CloudSyncSheet(
+                    state = cloudSyncState,
+                    initialSecret = initialSecret,
+                    onGenerateSecret = { viewModel.generateNewCloudSyncSecret() },
+                    onSaveAndSync = { endpoint, secret -> viewModel.saveCloudSyncConfigAndSync(endpoint, secret) },
+                    onSyncNow = { viewModel.triggerCloudSyncNow(force = true, silent = false) },
+                    onPauseSync = { viewModel.pauseCloudSync() },
+                    onDeleteCloudVault = { viewModel.deleteCloudVaultAndDisconnect() },
+                    onShowTip = { type, msg -> viewModel.showGlobalToast(type, msg) },
+                    onDismiss = { showCloudSyncSheet = false }
                 )
             }
 

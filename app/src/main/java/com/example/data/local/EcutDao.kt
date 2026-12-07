@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -82,9 +83,55 @@ interface EcutDao {
     @Query("DELETE FROM course_reminders WHERE id = :id")
     suspend fun deleteReminderById(id: Long)
 
+    @Query("DELETE FROM courses WHERE isManual = 1")
+    suspend fun deleteAllManualCourses()
+
+    @Query("DELETE FROM courses WHERE isManual = 0")
+    suspend fun deleteAllOfficialCourses()
+
+    @Query("DELETE FROM course_reminders")
+    suspend fun deleteAllReminders()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertReminders(reminders: List<CourseReminderEntity>)
+
+    @Transaction
+    suspend fun replaceManualCoursesAtomically(courses: List<CourseEntity>) {
+        deleteAllManualCourses()
+        if (courses.isNotEmpty()) {
+            insertCourses(courses)
+        }
+    }
+
+    @Transaction
+    suspend fun replaceAllRemindersAtomically(reminders: List<CourseReminderEntity>) {
+        deleteAllReminders()
+        if (reminders.isNotEmpty()) {
+            insertReminders(reminders)
+        }
+    }
+
+    @Transaction
+    suspend fun replaceEduSnapshotAtomically(
+        officialCourses: List<CourseEntity>,
+        grades: List<GradeEntity>
+    ) {
+        deleteAllOfficialCourses()
+        if (officialCourses.isNotEmpty()) {
+            insertCourses(officialCourses)
+        }
+        deleteAllGrades()
+        if (grades.isNotEmpty()) {
+            insertGrades(grades)
+        }
+    }
+
     // Grades
     @Query("SELECT * FROM grades ORDER BY semSort ASC, id ASC")
     fun getAllGrades(): Flow<List<GradeEntity>>
+
+    @Query("SELECT * FROM grades ORDER BY semSort ASC, id ASC")
+    suspend fun getAllGradesSync(): List<GradeEntity>
 
     @Query("SELECT COUNT(*) FROM grades")
     suspend fun getGradeCount(): Int
