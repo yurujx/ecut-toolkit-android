@@ -17,6 +17,8 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.data.local.LogLevel
 import com.example.data.local.NetworkRoute
+import com.example.data.selection.SelectionTabItem
+import com.example.data.selection.SelectionTeachingClass
 import android.util.Base64
 import java.io.File
 import java.io.FileOutputStream
@@ -35,8 +37,9 @@ class JwglxtWebEngine(
     private val onGradesError: (reason: String) -> Unit,
     private val onGrabberEvent: (msg: String, level: LogLevel, code: String?) -> Unit,
     private val onGrabSuccess: (code: String, detail: String) -> Unit,
-    private val onSelectableCoursesFetched: (jsonStr: String) -> Unit,
-    private val onDirectSelectFeedback: (msg: String, success: Boolean) -> Unit,
+    private val onSelectionSnapshotFetched: (jsonStr: String) -> Unit = {},
+    private val onSelectionCourseDetailsFetched: (kchId: String, jsonStr: String) -> Unit = { _, _ -> },
+    private val onSelectionActionFeedback: (action: String, kchId: String, jxbId: String, success: Boolean, msg: String, updatedCount: Int) -> Unit = { _, _, _, _, _, _ -> },
     private val onPingjiaoListFetched: (jsonStr: String) -> Unit,
     private val onPingjiaoFeedback: (statusMsg: String, filledCount: Int) -> Unit,
     private val onAcademicProgressFetched: (jsonStr: String) -> Unit,
@@ -94,6 +97,16 @@ class JwglxtWebEngine(
         val keyword: String
     )
 
+    private data class PendingSelectionSnapshotQuery(
+        val keyword: String = "",
+        val onlyAvailableServerSide: Boolean = false,
+        val clearGradeFilter: Boolean = false,
+        val startPage: Int = 1,
+        val pageSize: Int = 20,
+        val isAppendPage: Boolean = false
+    )
+
+    @Volatile private var pendingSelectionQuery: PendingSelectionSnapshotQuery? = null
     @Volatile private var pendingAcademicProgress: Boolean = false
     @Volatile private var pendingTranscriptRequest: Pair<Boolean, String>? = null
     @Volatile private var isTranscriptCapturing: Boolean = false
@@ -355,7 +368,9 @@ class JwglxtWebEngine(
                             } else if (latestLower.contains("/xspj")) {
                                 injectPingjiaoListExtractor()
                             } else if (latestLower.contains("/xsxk/")) {
-                                fetchSelectableCoursesFromPage(autoClickQuery = true)
+                                val q = pendingSelectionQuery ?: PendingSelectionSnapshotQuery()
+                                pendingSelectionQuery = null
+                                evaluateSelectionSnapshotJs(q)
                             } else if (latestLower.contains("/xsxy/xsxyqk") && pendingAcademicProgress) {
                                 pendingAcademicProgress = false
                                 injectAcademicProgressScraper()
@@ -647,16 +662,30 @@ class JwglxtWebEngine(
         }
 
         @JavascriptInterface
-        fun onSelectableCoursesJson(jsonStr: String) {
+        fun onSelectionSnapshotJson(jsonStr: String) {
             mainHandler.post {
-                onSelectableCoursesFetched(jsonStr)
+                onSelectionSnapshotFetched(jsonStr)
             }
         }
 
         @JavascriptInterface
-        fun onDirectSelectResult(msg: String, success: Boolean) {
+        fun onSelectionCourseDetailsJson(kchId: String, jsonStr: String) {
             mainHandler.post {
-                onDirectSelectFeedback(msg, success)
+                onSelectionCourseDetailsFetched(kchId, jsonStr)
+            }
+        }
+
+        @JavascriptInterface
+        fun onSelectionActionResult(
+            action: String,
+            kchId: String,
+            jxbId: String,
+            success: Boolean,
+            msg: String,
+            updatedCount: Int
+        ) {
+            mainHandler.post {
+                onSelectionActionFeedback(action, kchId, jxbId, success, msg, updatedCount)
             }
         }
 
@@ -1129,76 +1158,14 @@ class JwglxtWebEngine(
     }
 
     /**
-     * Real DOM-based Course Grabber inspection step (runs ONLY when on `/xsxk/`).
+     * Real Zhengfang V-9.0 AJAX Course Grabber polling step (runs ONLY when on `/xsxk/`).
+     * Resolves `do_jxb_id` via `PartDisplay` + `cxJxbWithKchZzxkYzb` and submits directly via `xkBcZyZzxkYzb`.
      */
-    fun executeDomGrabStep(targetsJson: String, autoRefresh: Boolean) {
-        val escapedJson = JSONObject.quote(targetsJson)
-        val js = """
-            (function() {
-                try {
-                    var path = (location.pathname || '').toLowerCase();
-                    if (path.indexOf('/xsxk/') < 0) {
-                        window.EcutAndroidBridge.onBridgeLog('当前页面非教务选课页，请点击「打开选课页」进入自主选课', 'warn', '');
-                        return;
-                    }
-                    if ($autoRefresh) {
-                        var qBtn = document.querySelector('#btn_query, button[id*="query"], button.btn-primary');
-                        if (qBtn && (qBtn.textContent || '').indexOf('查询') >= 0) {
-                            qBtn.click();
-                        }
-                    }
-                    var targets = JSON.parse($escapedJson);
-                    var rows = document.querySelectorAll('table tbody tr.body_tr, table tbody tr');
-                    if (!rows || !rows.length) {
-                        window.EcutAndroidBridge.onBridgeLog('选课列表暂无课程行，等待页面加载…', 'info', '');
-                        return;
-                    }
-                    for (var t = 0; t < targets.length; t++) {
-                        var tg = targets[t];
-                        var code = String(tg.code || '');
-                        var timeFilters = tg.timeFilters || [];
-                        var teacherFilters = tg.teacherFilters || [];
-                        if (!code) continue;
-
-                        for (var i = 0; i < rows.length; i++) {
-                            var row = rows[i];
-                            var txt = (row.textContent || '').replace(/\s+/g, ' ');
-                            if (txt.indexOf(code) < 0) continue;
-                            if (txt.indexOf('退选') >= 0) {
-                                window.EcutAndroidBridge.onGrabSuccessJs(code, '检测到该课程已显示「退选」(已选上)');
-                                break;
-                            }
-                            if (txt.indexOf('已满') >= 0) continue;
-
-                            var okTime = true;
-                            for (var tf = 0; tf < timeFilters.length; tf++) {
-                                if (txt.indexOf(timeFilters[tf]) < 0) { okTime = false; break; }
-                            }
-                            if (!okTime) continue;
-
-                            var okTeacher = true;
-                            for (var tc = 0; tc < teacherFilters.length; tc++) {
-                                if (txt.indexOf(teacherFilters[tc]) < 0) { okTeacher = false; break; }
-                            }
-                            if (!okTeacher) continue;
-
-                            var btn = row.querySelector('button, a.btn, input[type="button"]');
-                            if (btn && (btn.textContent || btn.value || '').indexOf('选课') >= 0) {
-                                btn.click();
-                                window.EcutAndroidBridge.onBridgeLog('发现余量并触发选课点击: ' + code, 'success', code);
-                                setTimeout(function() {
-                                    var okBtn = document.querySelector('button[data-bb-handler="ok"], #btn_ok, .bootbox-accept');
-                                    if (okBtn) okBtn.click();
-                                }, 400);
-                                break;
-                            }
-                        }
-                    }
-                } catch (e) {
-                    window.EcutAndroidBridge.onBridgeLog('DOM 选课扫描异常: ' + e.message, 'error', '');
-                }
-            })();
-        """.trimIndent()
+    fun executeApiGrabStep(targetsJson: String, clearGradeFilter: Boolean) {
+        val js = CourseSelectionJsScripts.buildApiGrabStepJs(
+            targetsJson = targetsJson,
+            clearGradeFilter = clearGradeFilter
+        )
         getOrCreateWebView().evaluateJavascript(js, null)
     }
 
@@ -1731,207 +1698,122 @@ class JwglxtWebEngine(
     }
 
     /**
-     * Reads Zhengfang `/xsxk/` category tabs and selectable course rows for the native Self-Selection Browser.
+     * Fetches Zhengfang V-9.0 (`/xsxk/`) round metadata, category tabs, chosen courses, and
+     * paged selectable course skeletons via native `fetch` POST calls.
+     * Automatically navigates to `/xsxk/` first if the WebView is currently on another page.
      */
-    fun fetchSelectableCoursesFromPage(autoClickQuery: Boolean = true) {
-        val js = """
-            (function() {
-                try {
-                    var path = (location.pathname || '').toLowerCase();
-                    if (path.indexOf('/xsxk/') < 0) {
-                        window.EcutAndroidBridge.onSelectableCoursesJson(JSON.stringify({
-                            tabs: [],
-                            courses: [],
-                            notice: '尚未进入教务选课页，请先登录教务或点击「拉取列表」进入选课系统'
-                        }));
-                        return;
-                    }
+    fun fetchCourseSelectionSnapshot(
+        route: NetworkRoute,
+        keyword: String = "",
+        onlyAvailableServerSide: Boolean = false,
+        clearGradeFilter: Boolean = false,
+        startPage: Int = 1,
+        pageSize: Int = 20,
+        isAppendPage: Boolean = false,
+        forceReloadIndex: Boolean = false
+    ) {
+        val query = PendingSelectionSnapshotQuery(
+            keyword = keyword,
+            onlyAvailableServerSide = onlyAvailableServerSide,
+            clearGradeFilter = clearGradeFilter,
+            startPage = startPage,
+            pageSize = pageSize,
+            isAppendPage = isAppendPage
+        )
+        if (forceReloadIndex || !currentLoadedUrl.lowercase().contains("/xsxk/")) {
+            pendingSelectionQuery = query
+            openGrabberPage(route)
+            return
+        }
+        evaluateSelectionSnapshotJs(query)
+    }
 
-                    if ($autoClickQuery) {
-                        var qBtn = document.querySelector('#btn_query, button[id*="query"], button.btn-primary');
-                        if (qBtn && (qBtn.textContent || '').indexOf('查询') >= 0) {
-                            qBtn.click();
-                        }
-                    }
-
-                    var tries = 0;
-                    function collect() {
-                        tries++;
-                        var tabs = [];
-                        var tabLinks = document.querySelectorAll('#nav_tab li a, ul.nav-tabs li a');
-                        for (var t = 0; t < tabLinks.length; t++) {
-                            var a = tabLinks[t];
-                            var tName = (a.textContent || '').replace(/\s+/g, ' ').trim();
-                            if (!tName) continue;
-                            var li = a.parentElement;
-                            var active = (li && li.className && li.className.indexOf('active') >= 0) ||
-                                         (a.className && a.className.indexOf('active') >= 0);
-                            tabs.push({ index: t, name: tName, active: !!active });
-                        }
-
-                        var courses = [];
-                        var rows = document.querySelectorAll('table tbody tr.body_tr, table tbody tr');
-                        for (var i = 0; i < rows.length; i++) {
-                            var row = rows[i];
-                            var txt = (row.textContent || '').replace(/\s+/g, ' ').trim();
-                            if (!txt || txt.length < 4) continue;
-
-                            var g = function(sel) {
-                                var el = row.querySelector(sel);
-                                return el ? (el.textContent || el.value || '').replace(/\s+/g, ' ').trim() : '';
-                            };
-                            var name = g('td.jxbmc, td.kcmc, td[data-field="jxbmc"], td[data-field="kcmc"]');
-                            var kch = g('td.kch_id, td.kch, td[data-field="kch_id"], td[data-field="kch"]');
-                            var teacher = g('td.jsxmzc, td.jsxm, td[data-field="jsxmzc"]');
-                            var timeInfo = g('td.sksj, td[data-field="sksj"]');
-                            var location = g('td.jxdd, td[data-field="jxdd"]');
-                            var credit = g('td.xf, td[data-field="xf"]');
-                            var capacity = g('td.rsxx, td.yxzrs, td[data-field="rsxx"]');
-                            var jxbId = g('td.jxb_id, input[name="jxb_id"]') || row.getAttribute('id') || ('row_' + i);
-
-                            if (!name && !kch) continue;
-                            var btns = row.querySelectorAll('button, a.btn, input[type="button"]');
-                            var hasDrop = txt.indexOf('退选') >= 0;
-                            var hasSelect = false;
-                            for (var b = 0; b < btns.length; b++) {
-                                var bt = (btns[b].textContent || btns[b].value || '').trim();
-                                if (bt.indexOf('退选') >= 0) hasDrop = true;
-                                else if (bt.indexOf('选课') >= 0) hasSelect = true;
-                            }
-                            var isFull = txt.indexOf('已满') >= 0;
-                            if (!isFull && capacity.indexOf('/') >= 0) {
-                                var cp = capacity.split('/');
-                                var curN = parseInt(cp[0], 10);
-                                var maxN = parseInt(cp[1], 10);
-                                if (!isNaN(curN) && !isNaN(maxN) && maxN > 0 && curN >= maxN) {
-                                    isFull = true;
-                                }
-                            }
-                            courses.push({
-                                id: jxbId,
-                                kch: kch,
-                                name: name || kch,
-                                teacher: teacher || '未知教师',
-                                credit: credit,
-                                timeInfo: timeInfo || '见教务详情',
-                                location: location,
-                                capacity: capacity || (isFull ? '已满' : '-'),
-                                isSelected: hasDrop,
-                                isFull: isFull && !hasDrop,
-                                canSelect: hasSelect && !hasDrop && !isFull
-                            });
-                        }
-
-                        var notice = '';
-                        if (courses.length === 0) {
-                            var bodyTxt = (document.body && document.body.innerText) ? document.body.innerText : '';
-                            if (bodyTxt.indexOf('非选课时间') >= 0 || bodyTxt.indexOf('未开放') >= 0 || bodyTxt.indexOf('选课尚未开始') >= 0) {
-                                notice = '当前不在学校自主选课开放时段（可在「捡漏监控」提前配好目标课程）';
-                            } else if (tries < 6) {
-                                setTimeout(collect, 450);
-                                return;
-                            } else {
-                                notice = '当前分类下暂未查询到可选课程，可切换分类或打开教务原页查看';
-                            }
-                        }
-
-                        window.EcutAndroidBridge.onSelectableCoursesJson(JSON.stringify({
-                            tabs: tabs,
-                            courses: courses,
-                            notice: notice
-                        }));
-                    }
-                    setTimeout(collect, 550);
-                } catch (e) {
-                    window.EcutAndroidBridge.onSelectableCoursesJson(JSON.stringify({
-                        tabs: [],
-                        courses: [],
-                        notice: '读取选课列表异常: ' + e.message
-                    }));
-                }
-            })();
-        """.trimIndent()
+    private fun evaluateSelectionSnapshotJs(q: PendingSelectionSnapshotQuery) {
+        val js = CourseSelectionJsScripts.buildFetchSnapshotJs(
+            keyword = q.keyword,
+            onlyAvailableServerSide = q.onlyAvailableServerSide,
+            clearGradeFilter = q.clearGradeFilter,
+            startPage = q.startPage,
+            pageSize = q.pageSize,
+            isAppendPage = q.isAppendPage
+        )
         getOrCreateWebView().evaluateJavascript(js, null)
     }
 
-    fun switchSelectableCategoryTab(tabIndex: Int) {
-        val js = """
-            (function() {
-                try {
-                    var tabLinks = document.querySelectorAll('#nav_tab li a, ul.nav-tabs li a');
-                    if (tabLinks && tabLinks[$tabIndex]) {
-                        tabLinks[$tabIndex].click();
-                    }
-                } catch (e) {}
-            })();
-        """.trimIndent()
+    /**
+     * Switches the active Zhengfang V-9.0 course category tab by POSTing `zzxkyzb_cxZzxkYzbDisplay.html`
+     * and refreshing `#displayBox` hidden control fields before fetching the new tab's courses.
+     */
+    fun switchSelectionCategoryTab(tab: SelectionTabItem) {
+        val js = CourseSelectionJsScripts.buildSwitchTabJs(
+            tabIndex = tab.index,
+            tabName = tab.name,
+            kklxdm = tab.kklxdm,
+            xkkzId = tab.xkkzId,
+            njdmId = tab.njdmId,
+            zyhId = tab.zyhId,
+            xkkzXh = tab.xkkzXh
+        )
         getOrCreateWebView().evaluateJavascript(js, null)
-        mainHandler.postDelayed({ fetchSelectableCoursesFromPage(autoClickQuery = true) }, 700L)
     }
 
-    fun triggerDirectSelectOrDrop(rowId: String, courseName: String, isDrop: Boolean) {
-        val qId = JSONObject.quote(rowId)
-        val qName = JSONObject.quote(courseName)
-        val targetAction = if (isDrop) "退选" else "选课"
-        val js = """
-            (function() {
-                try {
-                    var rows = document.querySelectorAll('table tbody tr.body_tr, table tbody tr');
-                    var targetRow = null;
-                    for (var i = 0; i < rows.length; i++) {
-                        var r = rows[i];
-                        var jxbEl = r.querySelector('td.jxb_id, input[name="jxb_id"]');
-                        var jxbVal = jxbEl ? (jxbEl.textContent || jxbEl.value || '').trim() : '';
-                        if (jxbVal === $qId || r.getAttribute('id') === $qId || ('row_' + i) === $qId) {
-                            targetRow = r;
-                            break;
-                        }
-                    }
-                    if (!targetRow) {
-                        for (var j = 0; j < rows.length; j++) {
-                            if ((rows[j].textContent || '').indexOf($qName) >= 0) {
-                                targetRow = rows[j];
-                                break;
-                            }
-                        }
-                    }
-                    if (!targetRow) {
-                        window.EcutAndroidBridge.onDirectSelectResult('未在当前页面找到该教学班，请先刷新列表', false);
-                        return;
-                    }
-                    var btns = targetRow.querySelectorAll('button, a, input[type="button"]');
-                    var actionBtn = null;
-                    for (var b = 0; b < btns.length; b++) {
-                        var bt = (btns[b].textContent || btns[b].value || '').trim();
-                        if ('$targetAction' === '退选' && bt.indexOf('退选') >= 0) { actionBtn = btns[b]; break; }
-                        if ('$targetAction' === '选课' && bt.indexOf('选课') >= 0 && bt.indexOf('退选') < 0) { actionBtn = btns[b]; break; }
-                    }
-                    if (!actionBtn) {
-                        window.EcutAndroidBridge.onDirectSelectResult('该课程当前无法执行「$targetAction」', false);
-                        return;
-                    }
-                    actionBtn.click();
-                    setTimeout(function() {
-                        var okBtn = document.querySelector('button[data-bb-handler="ok"], #btn_ok, .bootbox-accept');
-                        if (okBtn) okBtn.click();
-                        setTimeout(function() {
-                            var alertEl = document.querySelector('.bootbox-body, .modal-body');
-                            var alertTxt = alertEl ? (alertEl.textContent || '').replace(/\s+/g, ' ').trim() : '';
-                            var closeBtn = document.querySelector('button[data-bb-handler="ok"], .bootbox-close-button, .modal .close');
-                            if (closeBtn) closeBtn.click();
-                            window.EcutAndroidBridge.onDirectSelectResult(
-                                alertTxt ? ('教务提示：' + alertTxt) : ('已提交「$targetAction」请求：' + $qName),
-                                true
-                            );
-                        }, 700);
-                    }, 450);
-                } catch (e) {
-                    window.EcutAndroidBridge.onDirectSelectResult('$targetAction 操作异常: ' + e.message, false);
-                }
-            })();
-        """.trimIndent()
+    /**
+     * Lazily loads full teaching class details (`do_jxb_id`, teacher, time, location, capacity, remark)
+     * for an expanded course group via `zzxkyzbjk_cxJxbWithKchZzxkYzb.html`.
+     */
+    fun fetchSelectionCourseDetails(kchId: String, cxbj: String, fxbj: String) {
+        val js = CourseSelectionJsScripts.buildFetchCourseDetailsJs(
+            kchId = kchId,
+            cxbj = cxbj,
+            fxbj = fxbj
+        )
         getOrCreateWebView().evaluateJavascript(js, null)
-        mainHandler.postDelayed({ fetchSelectableCoursesFromPage(autoClickQuery = false) }, 1600L)
+    }
+
+    /**
+     * Submits a direct course selection request via `zzxkyzb_cxCtKcZyZzxkYzb.html` (conflict check)
+     * followed by `zzxkyzbjk_xkBcZyZzxkYzb.html`.
+     */
+    fun submitDirectCourseSelection(cls: SelectionTeachingClass, skipConflictCheck: Boolean) {
+        val kcmcLabel = buildString {
+            if (cls.kch.isNotBlank()) append("(").append(cls.kch).append(")")
+            append(cls.courseName)
+            if (cls.credit.isNotBlank()) append(" - ").append(cls.credit).append(" 学分")
+        }
+        val js = CourseSelectionJsScripts.buildDirectSelectJs(
+            kchId = cls.kchId,
+            jxbId = cls.jxbId,
+            doJxbId = cls.doJxbId,
+            kcmcLabel = kcmcLabel,
+            cxbj = cls.cxbj,
+            xxkbj = cls.xxkbj,
+            kklxdm = cls.kklxdm,
+            skipConflictCheck = skipConflictCheck
+        )
+        getOrCreateWebView().evaluateJavascript(js, null)
+    }
+
+    /**
+     * Submits a direct course drop via `zzxkyzb_tuikBcZzxkYzb.html` (automatically resolving child
+     * `do_jxb_id`s via `zzxkyzb_cxZkcZzxkYzb.html` when `jxbzls > 1`).
+     */
+    fun submitDirectCourseDrop(
+        kchId: String,
+        jxbId: String,
+        doJxbId: String,
+        jxbzls: Int,
+        xkkzId: String,
+        kklxdm: String
+    ) {
+        val js = CourseSelectionJsScripts.buildDirectDropJs(
+            kchId = kchId,
+            jxbId = jxbId,
+            doJxbId = doJxbId,
+            jxbzls = jxbzls,
+            xkkzId = xkkzId,
+            kklxdm = kklxdm
+        )
+        getOrCreateWebView().evaluateJavascript(js, null)
     }
 
     fun buildTargetsJson(targets: List<com.example.data.local.GrabTargetEntity>): String {

@@ -24,9 +24,16 @@ import com.example.data.local.NetworkDetectMode
 import com.example.data.local.NetworkRoute
 import com.example.data.local.PendingScheduleImport
 import com.example.data.local.PingjiaoCourseItem
-import com.example.data.local.SelectableCourseItem
-import com.example.data.local.SelectableTabItem
 import com.example.data.local.SemesterConfig
+import com.example.data.selection.ChosenCourseItem
+import com.example.data.selection.CourseSelectionJsonParser
+import com.example.data.selection.CourseSelectionParser
+import com.example.data.selection.PendingSelectionConfirm
+import com.example.data.selection.SelectionCourseGroup
+import com.example.data.selection.SelectionRoundMeta
+import com.example.data.selection.SelectionTabItem
+import com.example.data.selection.SelectionTeachingClass
+import org.json.JSONObject
 import com.example.data.local.SemesterOption
 import com.example.data.local.SessionState
 import com.example.data.local.TerminalLog
@@ -231,18 +238,27 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     val gradeToast: StateFlow<Pair<String, String>?> = _gradeToast.asStateFlow()
     private var gradeToastJob: Job? = null
 
-    // 4. Course Selection Browser & Monitoring State (ZERO mock data)
-    private val _selectableTabs = MutableStateFlow<List<SelectableTabItem>>(emptyList())
-    val selectableTabs: StateFlow<List<SelectableTabItem>> = _selectableTabs.asStateFlow()
+    // 4. Course Selection (Zhengfang V-9.0 N253512) & API Monitoring State (ZERO mock data)
+    private val _selectionMeta = MutableStateFlow<SelectionRoundMeta?>(null)
+    val selectionMeta: StateFlow<SelectionRoundMeta?> = _selectionMeta.asStateFlow()
 
-    private val _selectableCourses = MutableStateFlow<List<SelectableCourseItem>>(emptyList())
-    val selectableCourses: StateFlow<List<SelectableCourseItem>> = _selectableCourses.asStateFlow()
+    private val _selectionTabs = MutableStateFlow<List<SelectionTabItem>>(emptyList())
+    val selectionTabs: StateFlow<List<SelectionTabItem>> = _selectionTabs.asStateFlow()
 
-    private val _selectableNotice = MutableStateFlow("点击「拉取可选列表」从正方教务加载当前开放课程")
-    val selectableNotice: StateFlow<String> = _selectableNotice.asStateFlow()
+    private val _selectionCourses = MutableStateFlow<List<SelectionCourseGroup>>(emptyList())
+    val selectionCourses: StateFlow<List<SelectionCourseGroup>> = _selectionCourses.asStateFlow()
 
-    private val _isLoadingSelectable = MutableStateFlow(false)
-    val isLoadingSelectable: StateFlow<Boolean> = _isLoadingSelectable.asStateFlow()
+    private val _chosenCourses = MutableStateFlow<List<ChosenCourseItem>>(emptyList())
+    val chosenCourses: StateFlow<List<ChosenCourseItem>> = _chosenCourses.asStateFlow()
+
+    private val _selectionNotice = MutableStateFlow("点击「拉取课程」从正方教务加载本轮选课与已选列表")
+    val selectionNotice: StateFlow<String> = _selectionNotice.asStateFlow()
+
+    private val _isLoadingSelection = MutableStateFlow(false)
+    val isLoadingSelection: StateFlow<Boolean> = _isLoadingSelection.asStateFlow()
+
+    private val _isLoadingMoreSelection = MutableStateFlow(false)
+    val isLoadingMoreSelection: StateFlow<Boolean> = _isLoadingMoreSelection.asStateFlow()
 
     private val _selectableSearchQuery = MutableStateFlow("")
     val selectableSearchQuery: StateFlow<String> = _selectableSearchQuery.asStateFlow()
@@ -250,8 +266,24 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     private val _onlyAvailableFilter = MutableStateFlow(false)
     val onlyAvailableFilter: StateFlow<Boolean> = _onlyAvailableFilter.asStateFlow()
 
+    private val _selectionClearGradeFilter = MutableStateFlow(false)
+    val selectionClearGradeFilter: StateFlow<Boolean> = _selectionClearGradeFilter.asStateFlow()
+
     private val _hideConflictFilter = MutableStateFlow(false)
     val hideConflictFilter: StateFlow<Boolean> = _hideConflictFilter.asStateFlow()
+
+    private val _expandedCourseKchIds = MutableStateFlow<Set<String>>(emptySet())
+    val expandedCourseKchIds: StateFlow<Set<String>> = _expandedCourseKchIds.asStateFlow()
+
+    private val _selectionActionBusyJxbId = MutableStateFlow<String?>(null)
+    val selectionActionBusyJxbId: StateFlow<String?> = _selectionActionBusyJxbId.asStateFlow()
+
+    private val _pendingSelectionConfirm = MutableStateFlow<PendingSelectionConfirm?>(null)
+    val pendingSelectionConfirm: StateFlow<PendingSelectionConfirm?> = _pendingSelectionConfirm.asStateFlow()
+
+    private var lastSelectionTabSwitchMillis: Long = 0L
+    private var selectionSessionReloadCount: Int = 0
+    private var activeSelectionPageEnd: Int = 0
 
     private val _grabberToast = MutableStateFlow<Pair<String, String>?>(null)
     val grabberToast: StateFlow<Pair<String, String>?> = _grabberToast.asStateFlow()
@@ -269,7 +301,7 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoRefresh = MutableStateFlow(true)
     val autoRefresh: StateFlow<Boolean> = _autoRefresh.asStateFlow()
 
-    private val _refreshIntervalSec = MutableStateFlow(10)
+    private val _refreshIntervalSec = MutableStateFlow(5)
     val refreshIntervalSec: StateFlow<Int> = _refreshIntervalSec.asStateFlow()
 
     private val _countdownRemainingSec = MutableStateFlow(0)
@@ -470,26 +502,198 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                 triggerConfetti()
             }
         },
-        onSelectableCoursesFetched = { jsonStr ->
-            _isLoadingSelectable.value = false
+        onSelectionSnapshotFetched = { jsonStr ->
+            _isLoadingSelection.value = false
+            _isLoadingMoreSelection.value = false
             try {
-                val (tabs, courses, notice) = repository.parseSelectableCoursesJson(jsonStr)
-                _selectableTabs.value = tabs
-                _selectableCourses.value = courses
-                _selectableNotice.value = if (notice.isNotBlank()) {
-                    notice
+                val snapshot = CourseSelectionJsonParser.parseSnapshot(jsonStr)
+                if (snapshot.sessionExpired) {
+                    if (selectionSessionReloadCount < 1) {
+                        selectionSessionReloadCount++
+                        _isLoadingSelection.value = true
+                        _selectionNotice.value = "教务选课会话超时，正在自动重载选课页…"
+                        appendLog("选课会话超时，自动重载选课页", LogLevel.WARNING)
+                        webEngine.fetchCourseSelectionSnapshot(
+                            route = _networkRoute.value,
+                            keyword = _selectableSearchQuery.value.trim(),
+                            onlyAvailableServerSide = _onlyAvailableFilter.value,
+                            clearGradeFilter = _selectionClearGradeFilter.value,
+                            startPage = 1,
+                            pageSize = 20,
+                            isAppendPage = false,
+                            forceReloadIndex = true
+                        )
+                    } else {
+                        _selectionNotice.value = snapshot.notice.ifBlank { "教务选课会话已失效，请重新登录教务系统" }
+                        showGrabberToast("warn", _selectionNotice.value, 3200L)
+                    }
                 } else {
-                    "已加载 ${courses.size} 门教学班（有余量 ${courses.count { it.canSelect }} 门）"
+                    selectionSessionReloadCount = 0
+                    val prevChosen = _chosenCourses.value
+                    val resolvedChosen = if (snapshot.isAppendPage && snapshot.chosen.isEmpty()) prevChosen else snapshot.chosen
+                    if (!snapshot.isAppendPage) {
+                        _chosenCourses.value = resolvedChosen
+                    }
+                    val mergedMeta = snapshot.meta.copy(
+                        selectedCount = if (resolvedChosen.isNotEmpty()) {
+                            resolvedChosen.map { it.kchId }.distinct().size
+                        } else {
+                            snapshot.meta.selectedCount
+                        }
+                    )
+                    _selectionMeta.value = mergedMeta
+                    if (snapshot.tabs.isNotEmpty()) {
+                        _selectionTabs.value = snapshot.tabs
+                    }
+                    if (!snapshot.isAppendPage) {
+                        _selectionCourses.value = snapshot.courses
+                        _expandedCourseKchIds.value = emptySet()
+                        activeSelectionPageEnd = snapshot.meta.loadedPageEnd
+                        if (snapshot.courses.size == 1) {
+                            toggleCourseGroupExpanded(snapshot.courses.first())
+                        }
+                    } else {
+                        val existingIds = _selectionCourses.value.map { it.kchId }.toSet()
+                        val appended = snapshot.courses.filter { it.kchId !in existingIds }
+                        _selectionCourses.value = _selectionCourses.value + appended
+                        activeSelectionPageEnd = snapshot.meta.loadedPageEnd
+                    }
+                    _selectionNotice.value = when {
+                        snapshot.notice.isNotBlank() -> snapshot.notice
+                        _selectionCourses.value.isNotEmpty() ->
+                            "已加载 ${_selectionCourses.value.size} 门可选课程 · 已选 ${resolvedChosen.size} 门"
+                        else -> "当前分类下暂无可选课程"
+                    }
                 }
             } catch (e: Exception) {
-                _selectableNotice.value = "选课列表解析失败: ${e.message}"
+                _selectionNotice.value = "选课数据解析失败: ${e.message}"
             }
         },
-        onDirectSelectFeedback = { msg, success ->
-            showGrabberToast(if (success) "ok" else "warn", msg, 3200L)
-            appendLog(msg, if (success) LogLevel.SUCCESS else LogLevel.WARNING)
-            if (success && msg.contains("选课") && !msg.contains("退选")) {
-                triggerConfetti()
+        onSelectionCourseDetailsFetched = { kchId, jsonStr ->
+            try {
+                val group = _selectionCourses.value.firstOrNull { it.kchId == kchId }
+                if (group != null) {
+                    val chosenMap = _chosenCourses.value.associateBy { it.jxbId }
+                    val meta = _selectionMeta.value
+                    val (classes, expired) = CourseSelectionJsonParser.parseCourseDetails(
+                        jsonStr = jsonStr,
+                        group = group,
+                        chosenMap = chosenMap,
+                        studentCampusId = meta?.studentCampusId.orEmpty(),
+                        crossCampusPromptEnabled = meta?.crossCampusPromptEnabled ?: false
+                    )
+                    if (expired) {
+                        _selectionCourses.value = _selectionCourses.value.map {
+                            if (it.kchId == kchId) it.copy(isLoadingDetails = false) else it
+                        }
+                        showGrabberToast("warn", "选课会话超时(JS-1)，正在刷新选课页…")
+                        if (selectionSessionReloadCount < 1) {
+                            selectionSessionReloadCount++
+                            webEngine.fetchCourseSelectionSnapshot(
+                                route = _networkRoute.value,
+                                keyword = _selectableSearchQuery.value.trim(),
+                                onlyAvailableServerSide = _onlyAvailableFilter.value,
+                                clearGradeFilter = _selectionClearGradeFilter.value,
+                                forceReloadIndex = true
+                            )
+                        }
+                    } else {
+                        _selectionCourses.value = _selectionCourses.value.map {
+                            if (it.kchId == kchId) {
+                                it.copy(
+                                    detailsLoaded = true,
+                                    isLoadingDetails = false,
+                                    classes = classes
+                                )
+                            } else {
+                                it
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                _selectionCourses.value = _selectionCourses.value.map {
+                    if (it.kchId == kchId) it.copy(isLoadingDetails = false) else it
+                }
+                showGrabberToast("warn", "教学班详情解析失败: ${e.message}")
+            }
+        },
+        onSelectionActionFeedback = { action, kchId, jxbId, success, msg, _ ->
+            when (action) {
+                "tab_switched" -> {
+                    if (success) {
+                        fetchCourseSelectionNow(isAppend = false)
+                    } else {
+                        _isLoadingSelection.value = false
+                        showGrabberToast("warn", msg.ifBlank { "切换课程分类失败" }, 3000L)
+                    }
+                }
+                "conflict_confirm" -> {
+                    _selectionActionBusyJxbId.value = null
+                    val targetCls = _selectionCourses.value
+                        .asSequence()
+                        .flatMap { it.classes.asSequence() }
+                        .firstOrNull { it.jxbId == jxbId || (it.kchId == kchId && jxbId.isBlank()) }
+                    if (targetCls != null) {
+                        _pendingSelectionConfirm.value = PendingSelectionConfirm(
+                            teachingClass = targetCls,
+                            title = "教务选课确认",
+                            message = msg,
+                            skipConflictCheck = true
+                        )
+                    } else {
+                        showGrabberToast("warn", msg, 3500L)
+                    }
+                }
+                "select" -> {
+                    _selectionActionBusyJxbId.value = null
+                    val parsedJson = try { JSONObject(msg) } catch (_: Exception) { null }
+                    val flag = parsedJson?.optString("flag") ?: if (success) "1" else "0"
+                    val innerMsg = parsedJson?.optString("msg") ?: msg
+                    val outcome = CourseSelectionParser.parseSelectResponse(flag, innerMsg)
+                    if (outcome.isSuccess) {
+                        showGrabberToast("ok", outcome.message, 3200L)
+                        appendLog("选课成功：${outcome.message}", LogLevel.SUCCESS)
+                        triggerConfetti()
+                        fetchCourseSelectionNow(isAppend = false)
+                    } else {
+                        if (outcome.isFull && outcome.updatedSelectedCount != null) {
+                            val newCount = outcome.updatedSelectedCount
+                            _selectionCourses.value = _selectionCourses.value.map { grp ->
+                                if (grp.kchId != kchId) grp else grp.copy(
+                                    classes = grp.classes.map { c ->
+                                        if (c.jxbId == jxbId) c.copy(selectedCount = newCount) else c
+                                    }
+                                )
+                            }
+                        }
+                        showGrabberToast("warn", outcome.message, 3600L)
+                        appendLog(outcome.message, LogLevel.WARNING)
+                    }
+                }
+                "drop" -> {
+                    _selectionActionBusyJxbId.value = null
+                    val (ok, text) = CourseSelectionParser.parseDropResponse(msg)
+                    if (ok) {
+                        showGrabberToast("ok", text, 2800L)
+                        appendLog("退选成功：$jxbId", LogLevel.SUCCESS)
+                        fetchCourseSelectionNow(isAppend = false)
+                    } else {
+                        showGrabberToast("warn", text, 3500L)
+                        appendLog("退选失败：$text", LogLevel.WARNING)
+                    }
+                }
+                "session_expired" -> {
+                    _selectionActionBusyJxbId.value = null
+                    if (selectionSessionReloadCount < 1) {
+                        selectionSessionReloadCount++
+                        appendLog("选课会话已超时($msg)，正在自动重载选课页…", LogLevel.WARNING)
+                        webEngine.openGrabberPage(_networkRoute.value)
+                    }
+                }
+                else -> {
+                    _selectionActionBusyJxbId.value = null
+                }
             }
         },
         onPingjiaoListFetched = { jsonStr ->
@@ -973,9 +1177,14 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         _syncSummaryText.value = ""
 
         // Clear live session-bound lists while retaining Room offline schedule & grades
-        _selectableTabs.value = emptyList()
-        _selectableCourses.value = emptyList()
-        _selectableNotice.value = "已退出登录，重新登录后可拉取可选列表"
+        _selectionMeta.value = null
+        _selectionTabs.value = emptyList()
+        _selectionCourses.value = emptyList()
+        _chosenCourses.value = emptyList()
+        _expandedCourseKchIds.value = emptySet()
+        _pendingSelectionConfirm.value = null
+        _selectionActionBusyJxbId.value = null
+        _selectionNotice.value = "已退出登录，重新登录后可拉取本轮选课与已选列表"
         _pingjiaoCourses.value = emptyList()
         _pingjiaoStatusMsg.value = "已退出登录，请重新登录后拉取评教列表"
         _emptyRoomMeta.value = null
@@ -1920,62 +2129,178 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         webEngine.openGrabberPage(_networkRoute.value)
     }
 
-    // --- Native Self-Selection Course Browser Handlers ---
+    // --- Native Zhengfang V-9.0 Self-Selection Course Browser Handlers ---
     fun setSelectableSearchQuery(q: String) {
         _selectableSearchQuery.value = q
     }
 
     fun setOnlyAvailableFilter(enabled: Boolean) {
         _onlyAvailableFilter.value = enabled
+        if (_selectionMeta.value != null && webEngine.currentLoadedUrl.lowercase().contains("/xsxk/")) {
+            fetchCourseSelectionNow(isAppend = false)
+        }
+    }
+
+    fun toggleClearGradeFilter() {
+        _selectionClearGradeFilter.value = !_selectionClearGradeFilter.value
+        if (webEngine.detectedJwglxtBase != null) {
+            fetchCourseSelectionNow(isAppend = false)
+        }
     }
 
     fun setHideConflictFilter(enabled: Boolean) {
         _hideConflictFilter.value = enabled
     }
 
-    fun fetchSelectableCoursesNow() {
+    fun fetchCourseSelectionNow(isAppend: Boolean = false, forceReloadIndex: Boolean = false) {
         if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
-            _selectableNotice.value = "尚未登录正方教务，请先完成统一认证"
+            _selectionNotice.value = "尚未登录正方教务，请先完成统一认证"
             openAuthWebView(_networkRoute.value.portalUrl)
             return
         }
         _isWebViewAttached.value = true
-        _isLoadingSelectable.value = true
-        _selectableNotice.value = "正在从正方教务拉取可选课程列表…"
-        if (webEngine.currentLoadedUrl.lowercase().contains("/xsxk/")) {
-            webEngine.fetchSelectableCoursesFromPage(autoClickQuery = true)
+        val startPage = if (isAppend) (activeSelectionPageEnd + 1).coerceAtLeast(1) else 1
+        if (isAppend) {
+            _isLoadingMoreSelection.value = true
         } else {
-            webEngine.openGrabberPage(_networkRoute.value)
+            _isLoadingSelection.value = true
+            _selectionNotice.value = "正在通过正方原生接口拉取本轮选课与已选列表…"
+        }
+        webEngine.fetchCourseSelectionSnapshot(
+            route = _networkRoute.value,
+            keyword = _selectableSearchQuery.value.trim(),
+            onlyAvailableServerSide = _onlyAvailableFilter.value,
+            clearGradeFilter = _selectionClearGradeFilter.value,
+            startPage = startPage,
+            pageSize = 20,
+            isAppendPage = isAppend,
+            forceReloadIndex = forceReloadIndex
+        )
+    }
+
+    fun selectSelectionTab(tab: SelectionTabItem) {
+        if (tab.isActive) return
+        val now = System.currentTimeMillis()
+        val elapsedMs = now - lastSelectionTabSwitchMillis
+        if (lastSelectionTabSwitchMillis > 0L && elapsedMs < 5000L) {
+            val waitSec = ((5000L - elapsedMs + 999L) / 1000L).coerceAtLeast(1L)
+            showGrabberToast("warn", "教务系统限制切换分类需间隔 5 秒，请 ${waitSec} 秒后再试")
+            return
+        }
+        lastSelectionTabSwitchMillis = now
+        _isLoadingSelection.value = true
+        _selectionTabs.value = _selectionTabs.value.map { it.copy(isActive = it.index == tab.index) }
+        webEngine.switchSelectionCategoryTab(tab)
+    }
+
+    fun toggleCourseGroupExpanded(group: SelectionCourseGroup) {
+        val current = _expandedCourseKchIds.value
+        if (group.kchId in current) {
+            _expandedCourseKchIds.value = current - group.kchId
+            return
+        }
+        _expandedCourseKchIds.value = current + group.kchId
+        if (!group.detailsLoaded && !group.isLoadingDetails) {
+            refreshCourseGroupDetails(group)
         }
     }
 
-    fun selectSelectableTab(tabIndex: Int) {
-        _isLoadingSelectable.value = true
-        webEngine.switchSelectableCategoryTab(tabIndex)
-    }
-
-    fun directSelectOrDropCourse(item: SelectableCourseItem, isDrop: Boolean) {
+    fun refreshCourseGroupDetails(group: SelectionCourseGroup) {
         if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
             openAuthWebView(_networkRoute.value.portalUrl)
             return
         }
-        showGrabberToast("ok", if (isDrop) "正在退选 ${item.name}…" else "正在提交选课 ${item.name}…", 2000L)
-        webEngine.triggerDirectSelectOrDrop(item.id, item.name, isDrop)
+        _selectionCourses.value = _selectionCourses.value.map {
+            if (it.kchId == group.kchId) it.copy(isLoadingDetails = true) else it
+        }
+        webEngine.fetchSelectionCourseDetails(group.kchId, group.cxbj, group.fxbj)
     }
 
-    fun addSelectableCourseToMonitor(item: SelectableCourseItem) {
-        val codeOrName = item.kch.ifBlank { item.name }
+    fun requestSelectTeachingClass(cls: SelectionTeachingClass, skipConflictCheck: Boolean = false) {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        if (cls.requiresSubClassDialog) {
+            showGrabberToast("warn", "该课程包含实验/子教学班，正在为你打开教务选课原页选择子班", 3200L)
+            openGrabberPageInWeb()
+            return
+        }
+        if (cls.doJxbId.isBlank()) {
+            showGrabberToast("warn", "缺少教学班加密编号，请折叠后重新展开刷新该课程")
+            return
+        }
+        if (cls.isCrossCampus && !skipConflictCheck) {
+            _pendingSelectionConfirm.value = PendingSelectionConfirm(
+                teachingClass = cls,
+                title = "跨校区选课提示",
+                message = "「${cls.courseName}」位于${cls.campusName.ifBlank { "其他校区" }}，与您当前所属校区不同，确定继续选课吗？",
+                skipConflictCheck = false
+            )
+            return
+        }
+        _selectionActionBusyJxbId.value = cls.jxbId
+        showGrabberToast("ok", "正在直连教务提交选课：${cls.courseName}…", 2000L)
+        webEngine.submitDirectCourseSelection(cls, skipConflictCheck = skipConflictCheck)
+    }
+
+    fun confirmPendingSelection() {
+        val pending = _pendingSelectionConfirm.value ?: return
+        _pendingSelectionConfirm.value = null
+        _selectionActionBusyJxbId.value = pending.teachingClass.jxbId
+        showGrabberToast("ok", "已确认，正在提交选课：${pending.teachingClass.courseName}…", 2000L)
+        webEngine.submitDirectCourseSelection(
+            cls = pending.teachingClass,
+            skipConflictCheck = pending.skipConflictCheck
+        )
+    }
+
+    fun dismissPendingSelection() {
+        _pendingSelectionConfirm.value = null
+    }
+
+    fun dropSelectedCourse(
+        kchId: String,
+        jxbId: String,
+        doJxbId: String,
+        jxbzls: Int,
+        xkkzId: String,
+        kklxdm: String,
+        courseName: String
+    ) {
+        if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
+            openAuthWebView(_networkRoute.value.portalUrl)
+            return
+        }
+        if (doJxbId.isBlank()) {
+            showGrabberToast("warn", "未获取到退课凭证，请点击上方「拉取课程」刷新后再试")
+            return
+        }
+        _selectionActionBusyJxbId.value = jxbId
+        showGrabberToast("ok", "正在提交退选：$courseName…", 2000L)
+        webEngine.submitDirectCourseDrop(
+            kchId = kchId,
+            jxbId = jxbId,
+            doJxbId = doJxbId,
+            jxbzls = jxbzls,
+            xkkzId = xkkzId,
+            kklxdm = kklxdm
+        )
+    }
+
+    fun addTeachingClassToMonitor(cls: SelectionTeachingClass) {
+        val codeOrName = cls.kch.ifBlank { cls.courseName }
         val ok = addGrabTarget(
             code = codeOrName,
             priority = 1,
             replaceCode = "",
-            timeFilter = item.timeInfo.takeIf { it != "见教务详情" } ?: "",
-            teacherFilter = item.teacher.takeIf { it != "未知教师" } ?: ""
+            timeFilter = cls.scheduleTime.takeIf { it.isNotBlank() && it.length <= 28 } ?: "",
+            teacherFilter = cls.teacherNames.takeIf { it.isNotBlank() && it != "待定" } ?: ""
         )
         if (ok) {
-            showGrabberToast("ok", "已加入捡漏监控：${item.name}")
+            showGrabberToast("ok", "已加入捡漏监控：${cls.courseName} (${cls.teacherNames})")
         } else {
-            showGrabberToast("warn", "「${item.name}」已在监控队列中")
+            showGrabberToast("warn", "「${cls.courseName}」已在监控队列中")
         }
     }
 
@@ -2018,20 +2343,22 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     fun setAutoRefresh(enabled: Boolean) {
         _autoRefresh.value = enabled
         appendLog(
-            if (enabled) "开启自动刷新 (每 ${_refreshIntervalSec.value} 秒)" else "关闭自动刷新",
+            if (enabled) "开启自动轮询 (每 ${_refreshIntervalSec.value} 秒)" else "关闭自动轮询",
             LogLevel.INFO
         )
     }
 
     fun setRefreshIntervalSec(sec: Int) {
-        _refreshIntervalSec.value = sec.coerceIn(2, 120)
+        // Keep >= 3s floor to avoid triggering Zhengfang server rate limits
+        _refreshIntervalSec.value = sec.coerceIn(3, 60)
     }
 
     fun startGrabber() {
         if (_isGrabberRunning.value) return
         val targets = grabTargets.value
         if (targets.isEmpty()) {
-            appendLog("请先在「目标与定时」中添加待选课程", LogLevel.WARNING)
+            appendLog("请先添加待捡漏的目标课程", LogLevel.WARNING)
+            showGrabberToast("warn", "请先点击「添加目标」添加至少一门待监控课程")
             return
         }
         if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
@@ -2040,7 +2367,7 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         if (!webEngine.currentLoadedUrl.lowercase().contains("/xsxk/")) {
-            appendLog("正在后台打开教务自主选课页面，加载完成后开始轮询…", LogLevel.INFO)
+            appendLog("正在后台加载教务自主选课页，就绪后开始直连 API 轮询…", LogLevel.INFO)
             _isWebViewAttached.value = true
             webEngine.openGrabberPage(_networkRoute.value)
         }
@@ -2051,7 +2378,8 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
 
         grabberJob = viewModelScope.launch {
             repository.resetAllGrabTargetStatuses()
-            appendLog("开始真实 DOM 监控 ${targets.size} 门课程", LogLevel.SUCCESS)
+            val intervalSec = _refreshIntervalSec.value.coerceIn(3, 60)
+            appendLog("已启动正方原生 API 捡漏监控（${targets.size} 门目标 · 间隔 ${intervalSec}s）", LogLevel.SUCCESS)
 
             while (_isGrabberRunning.value) {
                 val attempt = _grabAttempts.value + 1
@@ -2062,17 +2390,18 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                     .sortedBy { it.priority }
 
                 if (pendingTargets.isEmpty()) {
-                    appendLog("所有待选课程均已选上，自动停止监控", LogLevel.SUCCESS)
+                    appendLog("所有目标课程均已选上，自动停止监控", LogLevel.SUCCESS)
                     _isGrabberRunning.value = false
                     break
                 }
 
-                val shouldRefreshNow = _autoRefresh.value &&
-                    (attempt == 1 || attempt % _refreshIntervalSec.value.coerceAtLeast(2) == 0)
-
                 val targetsJson = webEngine.buildTargetsJson(pendingTargets)
-                webEngine.executeDomGrabStep(targetsJson, shouldRefreshNow)
-                delay(1200)
+                webEngine.executeApiGrabStep(
+                    targetsJson = targetsJson,
+                    clearGradeFilter = _selectionClearGradeFilter.value
+                )
+                val sleepSec = _refreshIntervalSec.value.coerceIn(3, 60)
+                delay(sleepSec * 1000L)
             }
         }
     }

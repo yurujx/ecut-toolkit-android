@@ -231,22 +231,27 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
     val academicProgressError by viewModel.academicProgressError.collectAsStateWithLifecycle()
     val transcriptPdfState by viewModel.transcriptPdfState.collectAsStateWithLifecycle()
 
-    // Course Selection & Monitor states
-    val selectableTabs by viewModel.selectableTabs.collectAsStateWithLifecycle()
-    val selectableCourses by viewModel.selectableCourses.collectAsStateWithLifecycle()
-    val selectableNotice by viewModel.selectableNotice.collectAsStateWithLifecycle()
-    val isLoadingSelectable by viewModel.isLoadingSelectable.collectAsStateWithLifecycle()
+    // Course Selection (Zhengfang V-9.0) & Monitor states
+    val selectionMeta by viewModel.selectionMeta.collectAsStateWithLifecycle()
+    val selectionTabs by viewModel.selectionTabs.collectAsStateWithLifecycle()
+    val selectionCourses by viewModel.selectionCourses.collectAsStateWithLifecycle()
+    val chosenCourses by viewModel.chosenCourses.collectAsStateWithLifecycle()
+    val selectionNotice by viewModel.selectionNotice.collectAsStateWithLifecycle()
+    val isLoadingSelection by viewModel.isLoadingSelection.collectAsStateWithLifecycle()
+    val isLoadingMoreSelection by viewModel.isLoadingMoreSelection.collectAsStateWithLifecycle()
     val selectableSearchQuery by viewModel.selectableSearchQuery.collectAsStateWithLifecycle()
     val onlyAvailableFilter by viewModel.onlyAvailableFilter.collectAsStateWithLifecycle()
+    val selectionClearGradeFilter by viewModel.selectionClearGradeFilter.collectAsStateWithLifecycle()
     val hideConflictFilter by viewModel.hideConflictFilter.collectAsStateWithLifecycle()
+    val expandedCourseKchIds by viewModel.expandedCourseKchIds.collectAsStateWithLifecycle()
+    val selectionActionBusyJxbId by viewModel.selectionActionBusyJxbId.collectAsStateWithLifecycle()
+    val pendingSelectionConfirm by viewModel.pendingSelectionConfirm.collectAsStateWithLifecycle()
     val grabberToast by viewModel.grabberToast.collectAsStateWithLifecycle()
     val grabTargets by viewModel.grabTargets.collectAsStateWithLifecycle()
     val isGrabberRunning by viewModel.isGrabberRunning.collectAsStateWithLifecycle()
     val grabAttempts by viewModel.grabAttempts.collectAsStateWithLifecycle()
-    val autoRefresh by viewModel.autoRefresh.collectAsStateWithLifecycle()
     val refreshIntervalSec by viewModel.refreshIntervalSec.collectAsStateWithLifecycle()
     val countdownRemainingSec by viewModel.countdownRemainingSec.collectAsStateWithLifecycle()
-    val countdownTotalSec by viewModel.countdownTotalSec.collectAsStateWithLifecycle()
     val terminalLogs by viewModel.terminalLogs.collectAsStateWithLifecycle()
 
     // Pingjiao & Empty Classroom states
@@ -452,21 +457,27 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
             when (activeToolScreen) {
                 "grabber" -> GrabberScreen(
                     viewModel = viewModel,
+                    sessionState = sessionState,
                     currentSemesterCourses = semesterCourses,
-                    selectableTabs = selectableTabs,
-                    selectableCourses = selectableCourses,
-                    selectableNotice = selectableNotice,
-                    isLoadingSelectable = isLoadingSelectable,
+                    selectionMeta = selectionMeta,
+                    selectionTabs = selectionTabs,
+                    selectionCourses = selectionCourses,
+                    chosenCourses = chosenCourses,
+                    selectionNotice = selectionNotice,
+                    isLoadingSelection = isLoadingSelection,
+                    isLoadingMoreSelection = isLoadingMoreSelection,
                     selectableSearchQuery = selectableSearchQuery,
                     onlyAvailableFilter = onlyAvailableFilter,
+                    clearGradeFilter = selectionClearGradeFilter,
                     hideConflictFilter = hideConflictFilter,
+                    expandedCourseKchIds = expandedCourseKchIds,
+                    busyJxbId = selectionActionBusyJxbId,
+                    pendingSelectionConfirm = pendingSelectionConfirm,
                     targets = grabTargets,
                     isRunning = isGrabberRunning,
                     attempts = grabAttempts,
-                    autoRefresh = autoRefresh,
                     refreshIntervalSec = refreshIntervalSec,
                     countdownRemainingSec = countdownRemainingSec,
-                    countdownTotalSec = countdownTotalSec,
                     terminalLogs = terminalLogs,
                     toastMsg = grabberToast,
                     onBack = { activeToolScreen = null }
