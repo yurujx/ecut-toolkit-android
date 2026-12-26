@@ -53,6 +53,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
@@ -401,27 +404,30 @@ fun ScheduleScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .padding(2.dp)
+                    val viewModes = listOf("week" to "周表", "day" to "日程")
+                    SingleChoiceSegmentedButtonRow(
+                        modifier = Modifier.testTag("schedule_view_mode_segmented")
                     ) {
-                        listOf("week" to "周表", "day" to "日程").forEach { (mode, label) ->
+                        viewModes.forEachIndexed { idx, (mode, label) ->
                             val active = viewMode == mode
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(if (active) MaterialTheme.colorScheme.surface else Color.Transparent)
-                                    .clickable { viewModel.setScheduleViewMode(mode) }
-                                    .padding(horizontal = 10.dp, vertical = 5.dp)
-                                    .testTag("view_mode_$mode")
+                            SegmentedButton(
+                                selected = active,
+                                onClick = { viewModel.setScheduleViewMode(mode) },
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = viewModes.size),
+                                icon = {},
+                                colors = SegmentedButtonDefaults.colors(
+                                    activeContainerColor = primary.copy(alpha = 0.14f),
+                                    activeContentColor = primary,
+                                    inactiveContainerColor = MaterialTheme.colorScheme.surface,
+                                    inactiveContentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                                ),
+                                modifier = Modifier.testTag("view_mode_$mode")
                             ) {
                                 Text(
                                     text = label,
                                     fontSize = 12.sp,
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (active) primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    maxLines = 1
                                 )
                             }
                         }

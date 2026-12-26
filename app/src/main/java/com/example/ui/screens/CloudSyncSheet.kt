@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,14 +33,18 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PauseCircleOutline
+import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,22 +66,26 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.sync.CloudSyncUiState
 import com.example.data.sync.SyncCrypto
+import com.example.data.sync.SyncPairingUri
 import com.example.data.sync.SyncScope
 import com.example.ui.theme.ProBlue
 import com.example.ui.theme.ProGreen
 import com.example.ui.theme.ProOrange
 import com.example.ui.theme.ProRed
+import com.example.util.QrCodeUtils
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -107,6 +116,7 @@ fun CloudSyncSheet(
     var secretInput by remember { mutableStateOf(initialSecret) }
     var showSecretPlain by remember { mutableStateOf(initialSecret.isBlank()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var pairingQrUri by remember { mutableStateOf<String?>(null) }
 
     // Keep fields cleared if remote vault was just deleted and disconnected
     LaunchedEffect(state.hasSecret) {
@@ -419,6 +429,14 @@ fun CloudSyncSheet(
                             val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
                             if (text.isEmpty()) {
                                 onShowTip("warn", "剪贴板为空")
+                            } else if (text.lowercase(Locale.ROOT).startsWith("ecutsync://")) {
+                                SyncPairingUri.decode(text).onSuccess { payload ->
+                                    payload.endpoint?.let { endpointInput = it }
+                                    secretInput = payload.secret
+                                    onShowTip("ok", "已识别配对链接并填入服务器与密钥")
+                                }.onFailure { err ->
+                                    onShowTip("err", err.message ?: "配对链接无效")
+                                }
                             } else {
                                 secretInput = text
                                 onShowTip("ok", "已从剪贴板粘贴密钥")
@@ -434,6 +452,64 @@ fun CloudSyncSheet(
                         Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
                         Text("粘贴密钥", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                    }
+                }
+
+                // Cross-Platform QR Pairing Row (iOS <-> Android ecutsync://pair)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            QrCodeUtils.launchQrScanner(
+                                context = context,
+                                onScanned = { raw ->
+                                    SyncPairingUri.decode(raw).onSuccess { payload ->
+                                        val targetEndpoint = payload.endpoint
+                                            ?: normalizedEndpoint.ifEmpty { SyncCrypto.DEFAULT_ENDPOINT_URL }
+                                        endpointInput = targetEndpoint
+                                        secretInput = payload.secret
+                                        onShowTip("ok", "扫码配对成功，正在加密同步…")
+                                        onSaveAndSync(targetEndpoint, payload.secret)
+                                    }.onFailure { err ->
+                                        onShowTip("err", err.message ?: "无法解析配对二维码")
+                                    }
+                                },
+                                onError = { msg -> onShowTip("warn", msg) }
+                            )
+                        },
+                        enabled = !isBusy,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("cloud_sync_scan_qr_btn")
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = "扫码配对", modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("扫码配对", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                    }
+
+                    FilledTonalButton(
+                        onClick = {
+                            val targetEndpoint = normalizedEndpoint.ifEmpty { SyncCrypto.DEFAULT_ENDPOINT_URL }
+                            SyncPairingUri.encode(targetEndpoint, secretInput).onSuccess { uri ->
+                                pairingQrUri = uri
+                            }.onFailure { err ->
+                                onShowTip("warn", err.message ?: "请先填写有效密钥与 HTTPS 地址")
+                            }
+                        },
+                        enabled = !isBusy && normalizedSecret.length >= 8,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("cloud_sync_show_qr_btn")
+                    ) {
+                        Icon(Icons.Default.QrCode2, contentDescription = "生成配对二维码", modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text("生成配对二维码", fontSize = 12.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                     }
                 }
 
@@ -567,6 +643,116 @@ fun CloudSyncSheet(
                 }
             }
         }
+    }
+
+    pairingQrUri?.let { qrUri ->
+        val qrBitmap = remember(qrUri) { QrCodeUtils.generateQrBitmap(qrUri, 640) }
+        AlertDialog(
+            onDismissRequest = { pairingQrUri = null },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.QrCode2,
+                        contentDescription = null,
+                        tint = primary
+                    )
+                    Text("跨端配对二维码", fontWeight = FontWeight.ExtraBold)
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    // Pure white high-contrast container so Dark Mode remains effortlessly scannable
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = Color.White,
+                        border = BorderStroke(1.dp, Color(0xFFE2E8F0))
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(14.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (qrBitmap != null) {
+                                Image(
+                                    bitmap = qrBitmap.asImageBitmap(),
+                                    contentDescription = "跨端加密云同步配对二维码",
+                                    modifier = Modifier
+                                        .size(216.dp)
+                                        .testTag("cloud_sync_pairing_qr_image")
+                                )
+                            } else {
+                                Text(
+                                    text = "二维码生成失败",
+                                    color = ProRed,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "在另一台 iOS 或 Android 设备打开「跨端云同步 → 扫码配对」，即可自动填入服务器地址与加密密钥并同步。",
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        textAlign = TextAlign.Center,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = ProOrange.copy(alpha = 0.12f),
+                        border = BorderStroke(0.5.dp, ProOrange.copy(alpha = 0.4f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = "安全提示",
+                                tint = ProOrange,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "二维码含端到端加密密钥，切勿公开截图或转发给他人。",
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ProOrange
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { pairingQrUri = null },
+                    modifier = Modifier.testTag("cloud_sync_close_qr_btn")
+                ) {
+                    Text("关闭", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("ECUT Sync Pairing URI", qrUri))
+                        onShowTip("ok", "已复制配对链接（注意保密）")
+                    },
+                    modifier = Modifier.testTag("cloud_sync_copy_qr_uri_btn")
+                ) {
+                    Text("复制配对链接")
+                }
+            }
+        )
     }
 
     if (showDeleteConfirm) {

@@ -756,7 +756,9 @@ class CloudSyncCoordinator(
             }
         }
 
-        val localCourses = repository.exportAllOfficialCoursesForSync().map { it.toSyncDto(deviceId) }
+        val localCourses = CourseDedupeUtils.dedupeOfficialCourseDtos(
+            repository.exportAllOfficialCoursesForSync().map { it.toSyncDto(deviceId) }
+        )
         val localGrades = repository.exportAllGradesForSync().map { it.toSyncDto() }
         val storedTs = repository.getEduSnapshotUpdatedAtMillis()
         val storedDev = repository.getEduSnapshotUpdatedByDeviceId().ifBlank { deviceId }
@@ -774,48 +776,54 @@ class CloudSyncCoordinator(
             else -> 0L
         }
 
-        if (remoteSnap != null) {
-            if (SyncMerger.shouldPreferSnapshot(
-                    remoteSnap.updatedAtMillis,
-                    remoteSnap.updatedByDeviceId,
-                    effectiveLocalTs,
-                    storedDev
-                )
-            ) {
-                repository.applyRemoteEduSnapshot(
-                    officialCourses = remoteSnap.courses.map { it.toCourseEntity(forceManual = false) },
-                    grades = remoteSnap.grades.map { it.toGradeEntity() },
-                    updatedAtMillis = remoteSnap.updatedAtMillis,
-                    updatedByDeviceId = remoteSnap.updatedByDeviceId
-                )
-                store.setScopeRev(SyncScope.EDU_SNAPSHOT, expectedRev)
-                store.setScopeDirty(SyncScope.EDU_SNAPSHOT, false)
-                return ScopeSyncOutcome(pulled = true, pushed = false, updatedSalt = salt)
-            }
-            if (remoteSnap.updatedAtMillis == effectiveLocalTs && remoteSnap.updatedByDeviceId == storedDev) {
-                store.setScopeRev(SyncScope.EDU_SNAPSHOT, expectedRev)
-                store.setScopeDirty(SyncScope.EDU_SNAPSHOT, false)
-                return ScopeSyncOutcome(pulled = false, pushed = false, updatedSalt = salt)
-            }
-        }
-
-        if (!hasLocalData) {
-            store.setScopeRev(SyncScope.EDU_SNAPSHOT, expectedRev)
-            store.setScopeDirty(SyncScope.EDU_SNAPSHOT, false)
-            return ScopeSyncOutcome(updatedSalt = salt)
-        }
-
-        val pushTs = if (storedTs > 0L) storedTs else effectiveLocalTs.coerceAtLeast(System.currentTimeMillis())
-        repository.setEduSnapshotMetadata(pushTs, storedDev)
-        val payloadToPush = SyncEduSnapshotPayload(
-            updatedAtMillis = pushTs,
+        val localSnap = SyncEduSnapshotPayload(
+            updatedAtMillis = effectiveLocalTs,
             updatedByDeviceId = storedDev,
             courses = localCourses,
             grades = localGrades
         )
 
+        var mergedSnap = if (remoteSnap != null) {
+            SyncMerger.mergeEduSnapshots(localSnap, remoteSnap)
+        } else {
+            val pushTs = if (storedTs > 0L) storedTs else effectiveLocalTs.coerceAtLeast(System.currentTimeMillis())
+            localSnap.copy(updatedAtMillis = pushTs)
+        }
+
+        var didPull = false
+        if (!SyncMerger.areEduSnapshotsEquivalent(localSnap, mergedSnap)) {
+            repository.applyRemoteEduSnapshot(
+                officialCourses = mergedSnap.courses.map { it.toCourseEntity(forceManual = false) },
+                grades = mergedSnap.grades.map { it.toGradeEntity() },
+                updatedAtMillis = mergedSnap.updatedAtMillis,
+                updatedByDeviceId = mergedSnap.updatedByDeviceId
+            )
+            didPull = true
+        } else if (remoteSnap != null && mergedSnap.updatedAtMillis > storedTs) {
+            repository.setEduSnapshotMetadata(mergedSnap.updatedAtMillis, mergedSnap.updatedByDeviceId)
+        }
+
+        val hasMergedData = mergedSnap.courses.isNotEmpty() || mergedSnap.grades.isNotEmpty()
+        val needPush = if (expectedRev == 0) {
+            hasMergedData
+        } else {
+            remoteSnap == null || !SyncMerger.areEduSnapshotsEquivalent(mergedSnap, remoteSnap)
+        }
+
+        if (!needPush) {
+            store.setScopeRev(SyncScope.EDU_SNAPSHOT, expectedRev)
+            store.setScopeDirty(SyncScope.EDU_SNAPSHOT, false)
+            return ScopeSyncOutcome(pulled = didPull, pushed = false, updatedSalt = salt)
+        }
+
+        if (mergedSnap.updatedAtMillis <= 0L) {
+            val pushTs = System.currentTimeMillis()
+            mergedSnap = mergedSnap.copy(updatedAtMillis = pushTs, updatedByDeviceId = deviceId)
+            repository.setEduSnapshotMetadata(pushTs, deviceId)
+        }
+
         for (attempt in 0..MAX_CONFLICT_RETRIES) {
-            val bytes = SyncJsonCodec.encodeEduSnapshot(payloadToPush)
+            val bytes = SyncJsonCodec.encodeEduSnapshot(mergedSnap)
             val env = SyncCrypto.encrypt(
                 plaintext = bytes,
                 secret = secret,
@@ -828,7 +836,7 @@ class CloudSyncCoordinator(
                     store.setScopeRev(SyncScope.EDU_SNAPSHOT, putRes.response.rev)
                     store.setScopeDirty(SyncScope.EDU_SNAPSHOT, false)
                     return ScopeSyncOutcome(
-                        pulled = false,
+                        pulled = didPull,
                         pushed = true,
                         updatedSalt = putRes.response.salt.takeIf { isValidSalt16(it) } ?: salt,
                         newGlobalRev = putRes.response.globalRev
@@ -842,22 +850,30 @@ class CloudSyncCoordinator(
                         val latestRemote = SyncJsonCodec.decodeEduSnapshot(
                             SyncCrypto.decrypt(latestEnv, secret, vaultId, SyncScope.EDU_SNAPSHOT)
                         )
-                        if (SyncMerger.shouldPreferSnapshot(
-                                latestRemote.updatedAtMillis,
-                                latestRemote.updatedByDeviceId,
-                                payloadToPush.updatedAtMillis,
-                                payloadToPush.updatedByDeviceId
-                            )
-                        ) {
+                        val freshLocalCourses = CourseDedupeUtils.dedupeOfficialCourseDtos(
+                            repository.exportAllOfficialCoursesForSync().map { it.toSyncDto(deviceId) }
+                        )
+                        val freshLocalGrades = repository.exportAllGradesForSync().map { it.toSyncDto() }
+                        val freshLocalSnap = SyncEduSnapshotPayload(
+                            updatedAtMillis = repository.getEduSnapshotUpdatedAtMillis(),
+                            updatedByDeviceId = repository.getEduSnapshotUpdatedByDeviceId().ifBlank { deviceId },
+                            courses = freshLocalCourses,
+                            grades = freshLocalGrades
+                        )
+                        mergedSnap = SyncMerger.mergeEduSnapshots(freshLocalSnap, latestRemote)
+                        if (!SyncMerger.areEduSnapshotsEquivalent(freshLocalSnap, mergedSnap)) {
                             repository.applyRemoteEduSnapshot(
-                                officialCourses = latestRemote.courses.map { it.toCourseEntity(forceManual = false) },
-                                grades = latestRemote.grades.map { it.toGradeEntity() },
-                                updatedAtMillis = latestRemote.updatedAtMillis,
-                                updatedByDeviceId = latestRemote.updatedByDeviceId
+                                officialCourses = mergedSnap.courses.map { it.toCourseEntity(forceManual = false) },
+                                grades = mergedSnap.grades.map { it.toGradeEntity() },
+                                updatedAtMillis = mergedSnap.updatedAtMillis,
+                                updatedByDeviceId = mergedSnap.updatedByDeviceId
                             )
+                            didPull = true
+                        }
+                        if (SyncMerger.areEduSnapshotsEquivalent(mergedSnap, latestRemote)) {
                             store.setScopeRev(SyncScope.EDU_SNAPSHOT, expectedRev)
                             store.setScopeDirty(SyncScope.EDU_SNAPSHOT, false)
-                            return ScopeSyncOutcome(pulled = true, pushed = false, updatedSalt = salt)
+                            return ScopeSyncOutcome(pulled = didPull, pushed = false, updatedSalt = salt)
                         }
                     }
                     if (attempt == MAX_CONFLICT_RETRIES) {
@@ -866,7 +882,7 @@ class CloudSyncCoordinator(
                 }
             }
         }
-        return ScopeSyncOutcome(updatedSalt = salt)
+        return ScopeSyncOutcome(pulled = didPull, pushed = false, updatedSalt = salt)
     }
 
     private suspend fun fetchEnvelopeOnConflict(

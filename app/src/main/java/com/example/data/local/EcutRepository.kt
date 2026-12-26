@@ -249,15 +249,140 @@ class EcutRepository(
     suspend fun exportAllManualCoursesForSync(): List<CourseEntity> =
         dao.getAllCoursesIncludingDeleted().filter { it.isManual }
 
-    suspend fun applyMergedManualCourses(courses: List<CourseEntity>) {
-        dao.replaceManualCoursesAtomically(courses)
+    data class StartupDedupeResult(
+        val manualCleaned: Int,
+        val officialCleaned: Int,
+        val duplicateSyncIdsCleaned: Int
+    ) {
+        val manualDirty: Boolean get() = manualCleaned > 0
+        val eduDirty: Boolean get() = officialCleaned > 0
+    }
+
+    /**
+     * Idempotent startup cleanup for legacy databases containing duplicate courses:
+     * 1. Deduplicates identical lowercase `syncId` rows (deletes redundant DB copies).
+     * 2. Deduplicates active manual courses by `slotKey`: losers become soft-delete tombstones
+     *    (`tombstoneTs = max(loser, winner) + 1`) so cleanup propagates to peer devices.
+     * 3. Deduplicates active official courses by `slotKey`: losers are physically deleted.
+     */
+    suspend fun runStartupCourseDedupe(): StartupDedupeResult {
+        val all = dao.getAllCoursesIncludingDeleted()
+        if (all.size <= 1) return StartupDedupeResult(0, 0, 0)
+
+        val devId = getOrCreateDeviceSyncId()
+        val toDeleteIds = mutableListOf<Long>()
+        val toUpdate = mutableListOf<CourseEntity>()
+
+        // Phase 1: Deduplicate duplicate rows sharing identical lowercase syncId
+        val bySyncId = LinkedHashMap<String, CourseEntity>()
+        var syncIdDupes = 0
+        for (row in all) {
+            val key = row.syncId.trim().lowercase(java.util.Locale.ROOT)
+            if (key.isEmpty()) continue
+            val prev = bySyncId[key]
+            if (prev == null) {
+                bySyncId[key] = row
+            } else {
+                syncIdDupes++
+                val candPref = row.updatedAtMillis > prev.updatedAtMillis ||
+                    (row.updatedAtMillis == prev.updatedAtMillis && (row.deletedAtMillis != null && prev.deletedAtMillis == null)) ||
+                    (row.updatedAtMillis == prev.updatedAtMillis && (row.deletedAtMillis != null) == (prev.deletedAtMillis != null) && row.id > prev.id)
+                if (candPref) {
+                    toDeleteIds.add(prev.id)
+                    bySyncId[key] = row
+                } else {
+                    toDeleteIds.add(row.id)
+                }
+            }
+        }
+        val surviving = bySyncId.values.toList()
+
+        // Phase 2: Deduplicate active manual courses by slotKey -> convert losers to soft-delete tombstones
+        val activeManualBySlot = LinkedHashMap<String, MutableList<CourseEntity>>()
+        for (c in surviving) {
+            if (c.isManual && c.deletedAtMillis == null) {
+                activeManualBySlot.getOrPut(com.example.data.sync.CourseDedupeUtils.courseSlotKey(c)) { mutableListOf() }.add(c)
+            }
+        }
+        var manualCleaned = 0
+        for ((_, group) in activeManualBySlot) {
+            if (group.size <= 1) continue
+            var winner = group[0]
+            for (i in 1 until group.size) {
+                if (com.example.data.sync.CourseDedupeUtils.shouldPreferEntityForDedupe(group[i], winner)) {
+                    winner = group[i]
+                }
+            }
+            for (item in group) {
+                if (item.id == winner.id) continue
+                val tombstoneTs = maxOf(item.updatedAtMillis, winner.updatedAtMillis) + 1L
+                toUpdate.add(
+                    item.copy(
+                        deletedAtMillis = tombstoneTs,
+                        updatedAtMillis = tombstoneTs,
+                        updatedByDeviceId = devId
+                    )
+                )
+                manualCleaned++
+            }
+        }
+
+        // Phase 3: Deduplicate active official courses by slotKey -> physically delete losers
+        val activeOfficialBySlot = LinkedHashMap<String, MutableList<CourseEntity>>()
+        for (c in surviving) {
+            if (!c.isManual && c.deletedAtMillis == null) {
+                activeOfficialBySlot.getOrPut(com.example.data.sync.CourseDedupeUtils.courseSlotKey(c)) { mutableListOf() }.add(c)
+            }
+        }
+        var officialCleaned = 0
+        for ((_, group) in activeOfficialBySlot) {
+            if (group.size <= 1) continue
+            var winner = group[0]
+            for (i in 1 until group.size) {
+                if (com.example.data.sync.CourseDedupeUtils.shouldPreferEntityForDedupe(group[i], winner)) {
+                    winner = group[i]
+                }
+            }
+            for (item in group) {
+                if (item.id == winner.id) continue
+                toDeleteIds.add(item.id)
+                officialCleaned++
+            }
+        }
+
+        if (toDeleteIds.isNotEmpty() || toUpdate.isNotEmpty()) {
+            dao.applyCoursesDiffAtomically(
+                toInsert = emptyList(),
+                toUpdate = toUpdate,
+                toDeleteIds = toDeleteIds
+            )
+        }
+        return StartupDedupeResult(
+            manualCleaned = manualCleaned,
+            officialCleaned = officialCleaned,
+            duplicateSyncIdsCleaned = syncIdDupes
+        )
+    }
+
+    suspend fun applyMergedManualCourses(courses: List<CourseEntity>): Boolean {
+        val existing = dao.getAllManualCoursesSync()
+        val plan = com.example.data.sync.CourseDedupeUtils.computeManualCoursesSyncDiff(existing, courses)
+        if (plan.hasChanges) {
+            dao.applyCoursesDiffAtomically(plan.toInsert, plan.toUpdate, plan.toDeleteIds)
+        }
+        return plan.hasChanges
     }
 
     suspend fun exportAllRemindersForSync(): List<CourseReminderEntity> =
         dao.getAllRemindersIncludingDeleted()
 
-    suspend fun applyMergedReminders(reminders: List<CourseReminderEntity>) {
-        dao.replaceAllRemindersAtomically(reminders)
+    suspend fun applyMergedReminders(reminders: List<CourseReminderEntity>): Boolean {
+        val existing = dao.getAllRemindersIncludingDeleted()
+        val plan = com.example.data.sync.CourseDedupeUtils.computeRemindersSyncDiff(existing, reminders)
+        if (plan.hasChanges) {
+            dao.applyRemindersDiffAtomically(plan.toInsert, plan.toUpdate, plan.toDeleteIds)
+        }
+        return plan.hasChanges
     }
 
     suspend fun exportAllOfficialCoursesForSync(): List<CourseEntity> =
@@ -271,9 +396,34 @@ class EcutRepository(
         grades: List<GradeEntity>,
         updatedAtMillis: Long,
         updatedByDeviceId: String
-    ) {
-        dao.replaceEduSnapshotAtomically(officialCourses, grades)
+    ): Boolean {
+        val existingCourses = dao.getAllOfficialCoursesSync()
+        val existingGrades = dao.getAllGradesSync()
+        val devId = updatedByDeviceId.ifBlank { getOrCreateDeviceSyncId() }
+        val coursePlan = com.example.data.sync.CourseDedupeUtils.computeOfficialCoursesDiff(
+            existing = existingCourses,
+            incoming = officialCourses,
+            nowMillis = updatedAtMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            deviceId = devId,
+            preserveIncomingMetadata = true
+        )
+        val gradePlan = com.example.data.sync.CourseDedupeUtils.computeGradesDiff(
+            existing = existingGrades,
+            incoming = grades
+        )
+        val changed = coursePlan.hasChanges || gradePlan.hasChanges
+        if (changed) {
+            dao.applyEduSnapshotDiffAtomically(
+                coursesInsert = coursePlan.toInsert,
+                coursesUpdate = coursePlan.toUpdate,
+                coursesDeleteIds = coursePlan.toDeleteIds,
+                gradesInsert = gradePlan.toInsert,
+                gradesUpdate = gradePlan.toUpdate,
+                gradesDeleteIds = gradePlan.toDeleteIds
+            )
+        }
         setEduSnapshotMetadata(updatedAtMillis, updatedByDeviceId)
+        return changed
     }
 
     fun getOrCreateDeviceSyncId(): String {
@@ -284,14 +434,27 @@ class EcutRepository(
         return created
     }
 
-    suspend fun replaceSemesterCourses(year: Int, term: Int, courses: List<CourseEntity>) {
-        // Preserve manually added/imported courses (isManual = 1) during jwglxt re-sync
-        dao.deleteSyncedCoursesForSemester(year, term)
-        if (courses.isNotEmpty()) {
-            val now = System.currentTimeMillis()
-            val devId = getOrCreateDeviceSyncId()
-            dao.insertCourses(courses.map { it.copy(updatedAtMillis = now, deletedAtMillis = null, updatedByDeviceId = devId) })
+    /**
+     * Incrementally diffs fetched official courses against local `(year, term, isManual = 0)` by `slotKey`.
+     * Preserves untouched `syncId` & `updatedAtMillis` when content is identical.
+     * @return `true` only when at least one course was added, updated, or removed.
+     */
+    suspend fun replaceSemesterCourses(year: Int, term: Int, courses: List<CourseEntity>): Boolean {
+        val existing = dao.getOfficialCoursesForSemesterSync(year, term)
+        val now = System.currentTimeMillis()
+        val devId = getOrCreateDeviceSyncId()
+        val scopedIncoming = courses.map { it.copy(year = year, term = term, isManual = false) }
+        val plan = com.example.data.sync.CourseDedupeUtils.computeOfficialCoursesDiff(
+            existing = existing,
+            incoming = scopedIncoming,
+            nowMillis = now,
+            deviceId = devId,
+            preserveIncomingMetadata = false
+        )
+        if (plan.hasChanges) {
+            dao.applyCoursesDiffAtomically(plan.toInsert, plan.toUpdate, plan.toDeleteIds)
         }
+        return plan.hasChanges
     }
 
     suspend fun insertManualCourse(course: CourseEntity) {
@@ -360,15 +523,12 @@ class EcutRepository(
         }
 
         val existing = dao.getCoursesForSemesterSync(year, term)
-        fun dedupeKey(c: CourseEntity): String {
-            val normName = com.example.ui.theme.normalizeCourseNameForMatch(c.name)
-            return "$normName|${c.day ?: -1}|${c.sectionsCsv}|${c.weeksCsv}"
-        }
-        val existingKeys = existing.map { dedupeKey(it) }.toMutableSet()
+        val existingKeys = existing.map { com.example.data.sync.CourseDedupeUtils.courseSlotKey(it) }.toMutableSet()
+        val dedupedIncoming = com.example.data.sync.CourseDedupeUtils.dedupeCourseEntitiesBySlot(normalized)
         val toInsert = mutableListOf<CourseEntity>()
-        var skipped = 0
-        for (c in normalized) {
-            val k = dedupeKey(c)
+        var skipped = normalized.size - dedupedIncoming.size
+        for (c in dedupedIncoming) {
+            val k = com.example.data.sync.CourseDedupeUtils.courseSlotKey(c)
             if (k in existingKeys) {
                 skipped++
             } else {
@@ -480,11 +640,17 @@ class EcutRepository(
         return dao.purgeExpiredCourseTombstones(cutoff) + dao.purgeExpiredReminderTombstones(cutoff)
     }
 
-    suspend fun replaceAllGrades(grades: List<GradeEntity>) {
-        dao.deleteAllGrades()
-        if (grades.isNotEmpty()) {
-            dao.insertGrades(grades)
+    /**
+     * Incrementally diffs incoming grades against local Room grades by `gradeKey`.
+     * @return `true` only when at least one grade row was added, updated, or deleted.
+     */
+    suspend fun replaceAllGrades(grades: List<GradeEntity>): Boolean {
+        val existing = dao.getAllGradesSync()
+        val plan = com.example.data.sync.CourseDedupeUtils.computeGradesDiff(existing, grades)
+        if (plan.hasChanges) {
+            dao.applyGradesDiffAtomically(plan.toInsert, plan.toUpdate, plan.toDeleteIds)
         }
+        return plan.hasChanges
     }
 
     suspend fun addGrabTarget(target: GrabTargetEntity) {

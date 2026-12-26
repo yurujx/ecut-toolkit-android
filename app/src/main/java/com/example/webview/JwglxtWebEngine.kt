@@ -11,12 +11,15 @@ import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.example.data.local.LogLevel
 import com.example.data.local.NetworkRoute
+import com.example.data.local.PingjiaoCourseItem
+import com.example.data.local.PingjiaoFormDetail
 import com.example.data.selection.SelectionTabItem
 import com.example.data.selection.SelectionTeachingClass
 import android.util.Base64
@@ -42,6 +45,8 @@ class JwglxtWebEngine(
     private val onSelectionActionFeedback: (action: String, kchId: String, jxbId: String, success: Boolean, msg: String, updatedCount: Int) -> Unit = { _, _, _, _, _, _ -> },
     private val onPingjiaoListFetched: (jsonStr: String) -> Unit,
     private val onPingjiaoFeedback: (statusMsg: String, filledCount: Int) -> Unit,
+    private val onPingjiaoFormFetched: (jsonStr: String) -> Unit = {},
+    private val onPingjiaoActionResult: (jsonStr: String) -> Unit = {},
     private val onAcademicProgressFetched: (jsonStr: String) -> Unit,
     private val onAcademicProgressError: (reason: String) -> Unit,
     private val onTranscriptPdfReady: (filePath: String, fileName: String, isA3: Boolean) -> Unit,
@@ -82,6 +87,46 @@ class JwglxtWebEngine(
 
     private var autoJumpedFromEhall = false
     private var autoJumpedFromAtrust = false
+    @Volatile private var didCompleteAtrustCasLogin = false
+    @Volatile private var http401RetryCount = 0
+    @Volatile private var isHandlingHttp401SelfHeal = false
+    private var pendingSpaLoginConfirmRunnable: Runnable? = null
+
+    data class LoginDiagnosticEntry(
+        val timestampMillis: Long,
+        val stage: String,
+        val hostAndPath: String,
+        val statusCode: Int? = null
+    )
+
+    private val diagnosticTraceLock = Any()
+    private val diagnosticTraceRing = ArrayDeque<LoginDiagnosticEntry>(60)
+
+    private fun recordDiagnosticTrace(stage: String, url: String, statusCode: Int? = null) {
+        val safePath = LoginUrlHelper.sanitizeHostAndPath(url)
+        synchronized(diagnosticTraceLock) {
+            if (diagnosticTraceRing.size >= 60) {
+                diagnosticTraceRing.removeFirst()
+            }
+            diagnosticTraceRing.addLast(
+                LoginDiagnosticEntry(
+                    timestampMillis = System.currentTimeMillis(),
+                    stage = stage,
+                    hostAndPath = safePath,
+                    statusCode = statusCode
+                )
+            )
+        }
+    }
+
+    fun getSanitizedDiagnosticTrace(): List<LoginDiagnosticEntry> =
+        synchronized(diagnosticTraceLock) { diagnosticTraceRing.toList() }
+
+    private fun cancelPendingSpaLoginConfirm() {
+        pendingSpaLoginConfirmRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSpaLoginConfirmRunnable = null
+    }
+
     private var pendingScheduleRequest: Pair<Int, Int>? = null
     private var pendingGradesRequest: Boolean = false
     private var gradesDomFallbackTriggered: Boolean = false
@@ -266,6 +311,42 @@ class JwglxtWebEngine(
                     return !(u.startsWith("http://") || u.startsWith("https://"))
                 }
 
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (request?.isForMainFrame != true) return
+                    val failedUrl = request.url?.toString().orEmpty()
+                    val statusCode = errorResponse?.statusCode ?: return
+                    recordDiagnosticTrace("HTTP_ERR", failedUrl, statusCode)
+
+                    val isAtrustFastPathMiss = statusCode == 404 &&
+                        failedUrl.lowercase().contains("172-20-130-13.atrust.ecut.edu.cn/sso/jziotlogin")
+                    if ((statusCode == 401 || isAtrustFastPathMiss) &&
+                        LoginUrlHelper.isEcutAuthOrJwHost(failedUrl) &&
+                        !isHandlingHttp401SelfHeal &&
+                        http401RetryCount < 2
+                    ) {
+                        val target = LoginUrlHelper.buildHttp401SelfHealUrl(
+                            failedUrl = failedUrl,
+                            fallbackAppId = dynamicJwAppId,
+                            atrustEhallOrigin = NetworkRoute.ATRUST_WEBVPN.ehallOrigin
+                        ) ?: return
+                        isHandlingHttp401SelfHeal = true
+                        http401RetryCount++
+                        recordDiagnosticTrace("SELF_HEAL_${statusCode}", target, statusCode)
+                        mainHandler.postDelayed({
+                            try {
+                                view?.loadUrl(target)
+                            } finally {
+                                isHandlingHttp401SelfHeal = false
+                            }
+                        }, 50L)
+                    }
+                }
+
                 override fun doUpdateVisitedHistory(
                     view: WebView?,
                     url: String?,
@@ -309,12 +390,23 @@ class JwglxtWebEngine(
         }
 
         val lower = currentUrl.lowercase()
-        val isLoginPage = lower.contains("login_slogin") ||
-            lower.contains("/authserver/login") ||
-            lower.contains("/cas/login") ||
-            lower.contains("#/login") ||
-            lower.contains("portal/#!/login") ||
-            (lower.contains("atrust") && (lower.contains("/login") || lower.contains("/passport/")))
+
+        // Track aTrust CAS completion on intermediate auth callback so app_center can take fast-path
+        if (LoginUrlHelper.isAtrustCasCallback(currentUrl)) {
+            didCompleteAtrustCasLogin = true
+            cancelPendingSpaLoginConfirm()
+            recordDiagnosticTrace("ATRUST_CAS_CALLBACK", currentUrl)
+            return
+        }
+
+        // Ignore non-form aTrust auth/verify intermediate endpoints
+        if (LoginUrlHelper.isNonFormAtrustAuthEndpoint(currentUrl)) {
+            cancelPendingSpaLoginConfirm()
+            recordDiagnosticTrace("ATRUST_AUTH_STEP", currentUrl)
+            return
+        }
+
+        val isLoginPage = LoginUrlHelper.isLoginPageUrl(currentUrl)
 
         // Intercept window.open so aTrust / ehall app cards open in the same WebView
         if (isPageFinished) {
@@ -327,15 +419,35 @@ class JwglxtWebEngine(
             if (isPageFinished) {
                 injectAutofillUnblocker(view)
             }
-            mainHandler.post {
-                onPortalStageChanged(PortalStage.LOGIN_PAGE, currentUrl, "请完成统一身份认证登录")
-                val isSpaHashLogin = lower.contains("#/login") || lower.contains("portal/#!/login")
-                if (isPageFinished || isSpaHashLogin) {
-                    onLoginPageReady(currentUrl)
+            val isSpaHashLogin = LoginUrlHelper.isSpaHashLogin(currentUrl)
+            if (isSpaHashLogin) {
+                // Dwell ~850ms on SPA #/login before confirming login sheet / autofill to avoid transient flash
+                cancelPendingSpaLoginConfirm()
+                val confirmTask = Runnable {
+                    if (LoginUrlHelper.isSpaHashLogin(currentLoadedUrl)) {
+                        http401RetryCount = 0
+                        recordDiagnosticTrace("LOGIN_SPA_CONFIRMED", currentLoadedUrl)
+                        onPortalStageChanged(PortalStage.LOGIN_PAGE, currentLoadedUrl, "请完成统一身份认证登录")
+                        onLoginPageReady(currentLoadedUrl)
+                    }
+                }
+                pendingSpaLoginConfirmRunnable = confirmTask
+                mainHandler.postDelayed(confirmTask, 850L)
+            } else {
+                cancelPendingSpaLoginConfirm()
+                http401RetryCount = 0
+                recordDiagnosticTrace("LOGIN_PAGE", currentUrl)
+                mainHandler.post {
+                    onPortalStageChanged(PortalStage.LOGIN_PAGE, currentUrl, "请完成统一身份认证登录")
+                    if (isPageFinished) {
+                        onLoginPageReady(currentUrl)
+                    }
                 }
             }
             return
         }
+
+        cancelPendingSpaLoginConfirm()
 
         // 1. Detect 正方教务系统 (/jwglxt/)
         val jwIdx = lower.indexOf("/jwglxt")
@@ -343,6 +455,8 @@ class JwglxtWebEngine(
             val base = extractJwglxtBase(currentUrl)
             if (base != null) {
                 detectedJwglxtBase = base
+                http401RetryCount = 0
+                recordDiagnosticTrace("JWGLXT_READY", currentUrl)
                 mainHandler.post {
                     onPortalStageChanged(PortalStage.JWGLXT_READY, currentUrl, "已进入正方教务")
                 }
@@ -366,7 +480,7 @@ class JwglxtWebEngine(
                             if (latestLower.contains("/cjcx/")) {
                                 injectDomGradesAutoTriggerAndScan()
                             } else if (latestLower.contains("/xspj")) {
-                                injectPingjiaoListExtractor()
+                                fetchPingjiaoListAjax(base)
                             } else if (latestLower.contains("/xsxk/")) {
                                 val q = pendingSelectionQuery ?: PendingSelectionSnapshotQuery()
                                 pendingSelectionQuery = null
@@ -411,6 +525,8 @@ class JwglxtWebEngine(
             if (origin != null) {
                 detectedEhallOrigin = origin
             }
+            http401RetryCount = 0
+            recordDiagnosticTrace("EHALL_READY", currentUrl)
             mainHandler.post {
                 onPortalStageChanged(PortalStage.EHALL_READY, currentUrl, "已登录网上办事大厅，正在获取教务入口…")
             }
@@ -431,28 +547,44 @@ class JwglxtWebEngine(
             if (origin != null) {
                 detectedAtrustOrigin = origin
             }
+            http401RetryCount = 0
             val shouldJump = !autoJumpedFromAtrust
+            val useFastPath = didCompleteAtrustCasLogin
+            recordDiagnosticTrace(if (useFastPath) "ATRUST_CENTER_FASTPATH" else "ATRUST_CENTER", currentUrl)
             mainHandler.post {
                 onPortalStageChanged(
                     PortalStage.ATRUST_CENTER,
                     currentUrl,
-                    if (shouldJump) "已登录 aTrust，正在自动跳转正方教务…" else "已登录 aTrust，请点击页面中的「教务管理系统」或「办事大厅」"
+                    if (shouldJump) {
+                        if (useFastPath) "已通过 aTrust 认证，正在直连正方教务…" else "已登录 aTrust，正在自动跳转正方教务…"
+                    } else {
+                        "已登录 aTrust，请点击页面中的「教务管理系统」或「办事大厅」"
+                    }
                 )
             }
             if (shouldJump) {
                 autoJumpedFromAtrust = true
+                val jumpDelayMs = if (useFastPath) 250L else 600L
                 mainHandler.postDelayed({
                     val cur = currentLoadedUrl.lowercase()
                     if (cur.contains("atrust") && (cur.contains("app_center") || cur.contains("/portal/")) && !cur.contains("login")) {
-                        val targetUrl = "${NetworkRoute.ATRUST_WEBVPN.ehallOrigin}/appShow?appId=$dynamicJwAppId"
+                        val targetUrl = if (useFastPath) {
+                            LoginUrlHelper.ATRUST_FAST_SSO_URL
+                        } else {
+                            LoginUrlHelper.buildCleanEhallServiceLoginUrl(
+                                NetworkRoute.ATRUST_WEBVPN.ehallOrigin,
+                                dynamicJwAppId
+                            )
+                        }
+                        recordDiagnosticTrace(if (useFastPath) "ATRUST_FAST_SSO" else "ATRUST_EHALL_SSO", targetUrl)
                         onPortalStageChanged(
                             PortalStage.ATRUST_CENTER,
                             targetUrl,
-                            "已登录 aTrust，正在自动进入统一教务通道…"
+                            if (useFastPath) "正在通过 aTrust 极速通道直连正方教务…" else "已登录 aTrust，正在自动进入统一教务通道…"
                         )
                         getOrCreateWebView().loadUrl(targetUrl)
                     }
-                }, 800L)
+                }, jumpDelayMs)
             }
         }
     }
@@ -704,6 +836,20 @@ class JwglxtWebEngine(
         }
 
         @JavascriptInterface
+        fun onPingjiaoFormJson(jsonStr: String) {
+            mainHandler.post {
+                onPingjiaoFormFetched(jsonStr)
+            }
+        }
+
+        @JavascriptInterface
+        fun onPingjiaoActionJson(jsonStr: String) {
+            mainHandler.post {
+                onPingjiaoActionResult(jsonStr)
+            }
+        }
+
+        @JavascriptInterface
         fun onAcademicProgressJson(jsonStr: String) {
             mainHandler.post {
                 onAcademicProgressFetched(jsonStr)
@@ -796,7 +942,17 @@ class JwglxtWebEngine(
     fun loadPortal(route: NetworkRoute) {
         autoJumpedFromEhall = false
         autoJumpedFromAtrust = false
-        getOrCreateWebView().loadUrl(route.portalUrl)
+        didCompleteAtrustCasLogin = false
+        http401RetryCount = 0
+        isHandlingHttp401SelfHeal = false
+        cancelPendingSpaLoginConfirm()
+        val entryUrl = if (route == NetworkRoute.CAMPUS_EHALL) {
+            LoginUrlHelper.buildCleanEhallServiceLoginUrl(route.ehallOrigin, dynamicJwAppId)
+        } else {
+            route.portalUrl
+        }
+        recordDiagnosticTrace("LOAD_PORTAL", entryUrl)
+        getOrCreateWebView().loadUrl(entryUrl)
     }
 
     /**
@@ -810,6 +966,10 @@ class JwglxtWebEngine(
         currentLoadedUrl = ""
         autoJumpedFromEhall = false
         autoJumpedFromAtrust = false
+        didCompleteAtrustCasLogin = false
+        http401RetryCount = 0
+        isHandlingHttp401SelfHeal = false
+        cancelPendingSpaLoginConfirm()
         pendingScheduleRequest = null
         pendingGradesRequest = false
         gradesDomFallbackTriggered = false
@@ -861,11 +1021,15 @@ class JwglxtWebEngine(
                 loadUrl("$base/xtgl/index_initMenu.html")
             }
             route == NetworkRoute.ATRUST_WEBVPN -> {
-                // On aTrust without detected ehall yet, try aTrust ehall SSO or portal
-                loadUrl("${route.ehallOrigin}/appShow?appId=$dynamicJwAppId")
+                val target = if (didCompleteAtrustCasLogin) {
+                    LoginUrlHelper.ATRUST_FAST_SSO_URL
+                } else {
+                    LoginUrlHelper.buildCleanEhallServiceLoginUrl(route.ehallOrigin, dynamicJwAppId)
+                }
+                loadUrl(target)
             }
             else -> {
-                loadUrl("$ehall/appShow?appId=$dynamicJwAppId")
+                loadUrl(LoginUrlHelper.buildCleanEhallServiceLoginUrl(ehall, dynamicJwAppId))
             }
         }
     }
@@ -882,7 +1046,7 @@ class JwglxtWebEngine(
         if (!base.isNullOrBlank()) {
             when {
                 hashSuffix.contains("pingjiao") -> {
-                    loadUrl("$base/xspjgl/xspj_cxXspjIndex.html?gnmkdm=N401605&layout=default")
+                    loadUrl("$base/xspjgl/xspj_cxXspjIndex.html?doType=details&gnmkdm=N401605&layout=default")
                     return
                 }
                 appId == APP_ID_SCHEDULE -> {
@@ -904,7 +1068,11 @@ class JwglxtWebEngine(
             }
         }
         val origin = detectedEhallOrigin ?: route.ehallOrigin
-        loadUrl("$origin/appShow?appId=$resolvedId$hashSuffix")
+        if (hashSuffix.isEmpty() && detectedEhallOrigin.isNullOrBlank()) {
+            loadUrl(LoginUrlHelper.buildCleanEhallServiceLoginUrl(origin, resolvedId))
+        } else {
+            loadUrl("$origin/appShow?appId=$resolvedId$hashSuffix")
+        }
     }
 
     fun openGrabberPage(route: NetworkRoute): Boolean {
@@ -920,7 +1088,7 @@ class JwglxtWebEngine(
     fun openPingjiaoPage(route: NetworkRoute): Boolean {
         val base = detectedJwglxtBase
         if (!base.isNullOrBlank()) {
-            loadUrl("$base/xspjgl/xspj_cxXspjIndex.html?gnmkdm=N401605&layout=default")
+            loadUrl("$base/xspjgl/xspj_cxXspjIndex.html?doType=details&gnmkdm=N401605&layout=default")
             return true
         }
         loadSsoApp(route, APP_ID_JWGLXT, "#ecut_target=pingjiao")
@@ -1170,7 +1338,44 @@ class JwglxtWebEngine(
     }
 
     /**
-     * Extracts real evaluation courses from `#tempGrid` on Zhengfang's `/xspjgl/` page.
+     * Fetches evaluation list (`xspj_cxXspjIndex.html?doType=query&gnmkdm=N401605`) and stats
+     * (`xspj_cxXspjqk.html?gnmkdm=N401605`) directly via same-origin AJAX with `gnmkdm=N401605`
+     * in both URL query and POST body.
+     */
+    fun fetchPingjiaoListAjax(baseOverride: String? = null): Boolean {
+        val base = (baseOverride ?: detectedJwglxtBase)?.trimEnd('/') ?: return false
+        val js = PingjiaoJsScripts.buildFetchListAndStatsJs(base)
+        getOrCreateWebView().evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Loads the real questionnaire form (`xspj_cxXspjDisplay.html?gnmkdm=N401605`) via AJAX.
+     */
+    fun fetchPingjiaoFormAjax(item: PingjiaoCourseItem): Boolean {
+        val base = detectedJwglxtBase?.trimEnd('/') ?: return false
+        val js = PingjiaoJsScripts.buildFetchFormDisplayJs(base, item)
+        getOrCreateWebView().evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Saves (`tjzt=0`) or submits (`tjzt=1`) an evaluation form via `xspj_bcXspj.html` / `xspj_tjXspj.html`
+     * carrying `gnmkdm=N401605` in both URL query and POST body.
+     */
+    fun submitPingjiaoFormAjax(
+        item: PingjiaoCourseItem,
+        form: PingjiaoFormDetail,
+        isFinalSubmit: Boolean
+    ): Boolean {
+        val base = detectedJwglxtBase?.trimEnd('/') ?: return false
+        val js = PingjiaoJsScripts.buildSubmitOrSaveJs(base, item, form, isFinalSubmit)
+        getOrCreateWebView().evaluateJavascript(js, null)
+        return true
+    }
+
+    /**
+     * Extracts real evaluation courses from `#tempGrid` on Zhengfang's `/xspjgl/` page (DOM fallback).
      */
     fun injectPingjiaoListExtractor() {
         val js = """

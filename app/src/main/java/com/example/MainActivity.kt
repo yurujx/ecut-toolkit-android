@@ -256,7 +256,12 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
 
     // Pingjiao & Empty Classroom states
     val pingjiaoCourses by viewModel.pingjiaoCourses.collectAsStateWithLifecycle()
+    val pingjiaoStats by viewModel.pingjiaoStats.collectAsStateWithLifecycle()
     val currentPingjiaoIdx by viewModel.currentPingjiaoIndex.collectAsStateWithLifecycle()
+    val activePingjiaoForm by viewModel.activePingjiaoForm.collectAsStateWithLifecycle()
+    val isLoadingPingjiaoList by viewModel.isLoadingPingjiaoList.collectAsStateWithLifecycle()
+    val isLoadingPingjiaoForm by viewModel.isLoadingPingjiaoForm.collectAsStateWithLifecycle()
+    val isSubmittingPingjiao by viewModel.isSubmittingPingjiao.collectAsStateWithLifecycle()
     val pingjiaoStatusMsg by viewModel.pingjiaoStatusMsg.collectAsStateWithLifecycle()
     val emptyRoomMeta by viewModel.emptyRoomMeta.collectAsStateWithLifecycle()
     val emptyRoomBuildings by viewModel.emptyRoomBuildings.collectAsStateWithLifecycle()
@@ -484,8 +489,14 @@ fun EcutToolkitApp(viewModel: EcutViewModel) {
                 )
                 "pingjiao" -> PingjiaoScreen(
                     viewModel = viewModel,
+                    sessionState = sessionState,
                     courses = pingjiaoCourses,
+                    stats = pingjiaoStats,
                     currentIndex = currentPingjiaoIdx,
+                    activeForm = activePingjiaoForm,
+                    isLoadingList = isLoadingPingjiaoList,
+                    isLoadingForm = isLoadingPingjiaoForm,
+                    isSubmitting = isSubmittingPingjiao,
                     statusMessage = pingjiaoStatusMsg,
                     onBack = { activeToolScreen = null }
                 )

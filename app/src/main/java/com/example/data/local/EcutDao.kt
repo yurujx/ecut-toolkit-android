@@ -95,35 +95,95 @@ interface EcutDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertReminders(reminders: List<CourseReminderEntity>)
 
-    @Transaction
-    suspend fun replaceManualCoursesAtomically(courses: List<CourseEntity>) {
-        deleteAllManualCourses()
-        if (courses.isNotEmpty()) {
-            insertCourses(courses)
-        }
-    }
+    @Query("SELECT * FROM courses WHERE year = :year AND term = :term AND isManual = 0")
+    suspend fun getOfficialCoursesForSemesterSync(year: Int, term: Int): List<CourseEntity>
+
+    @Query("SELECT * FROM courses WHERE isManual = 1")
+    suspend fun getAllManualCoursesSync(): List<CourseEntity>
+
+    @Query("SELECT * FROM courses WHERE isManual = 0")
+    suspend fun getAllOfficialCoursesSync(): List<CourseEntity>
+
+    @Update
+    suspend fun updateCourses(courses: List<CourseEntity>)
+
+    @Query("DELETE FROM courses WHERE id IN (:ids)")
+    suspend fun deleteCoursesByIds(ids: List<Long>)
+
+    @Update
+    suspend fun updateReminders(reminders: List<CourseReminderEntity>)
+
+    @Query("DELETE FROM course_reminders WHERE id IN (:ids)")
+    suspend fun deleteRemindersByIds(ids: List<Long>)
+
+    @Update
+    suspend fun updateGrades(grades: List<GradeEntity>)
+
+    @Query("DELETE FROM grades WHERE id IN (:ids)")
+    suspend fun deleteGradesByIds(ids: List<Long>)
 
     @Transaction
-    suspend fun replaceAllRemindersAtomically(reminders: List<CourseReminderEntity>) {
-        deleteAllReminders()
-        if (reminders.isNotEmpty()) {
-            insertReminders(reminders)
-        }
-    }
-
-    @Transaction
-    suspend fun replaceEduSnapshotAtomically(
-        officialCourses: List<CourseEntity>,
-        grades: List<GradeEntity>
+    suspend fun applyCoursesDiffAtomically(
+        toInsert: List<CourseEntity>,
+        toUpdate: List<CourseEntity>,
+        toDeleteIds: List<Long>
     ) {
-        deleteAllOfficialCourses()
-        if (officialCourses.isNotEmpty()) {
-            insertCourses(officialCourses)
+        if (toDeleteIds.isNotEmpty()) {
+            toDeleteIds.chunked(500).forEach { deleteCoursesByIds(it) }
         }
-        deleteAllGrades()
-        if (grades.isNotEmpty()) {
-            insertGrades(grades)
+        if (toUpdate.isNotEmpty()) {
+            updateCourses(toUpdate)
         }
+        if (toInsert.isNotEmpty()) {
+            insertCourses(toInsert)
+        }
+    }
+
+    @Transaction
+    suspend fun applyRemindersDiffAtomically(
+        toInsert: List<CourseReminderEntity>,
+        toUpdate: List<CourseReminderEntity>,
+        toDeleteIds: List<Long>
+    ) {
+        if (toDeleteIds.isNotEmpty()) {
+            toDeleteIds.chunked(500).forEach { deleteRemindersByIds(it) }
+        }
+        if (toUpdate.isNotEmpty()) {
+            updateReminders(toUpdate)
+        }
+        if (toInsert.isNotEmpty()) {
+            insertReminders(toInsert)
+        }
+    }
+
+    @Transaction
+    suspend fun applyGradesDiffAtomically(
+        toInsert: List<GradeEntity>,
+        toUpdate: List<GradeEntity>,
+        toDeleteIds: List<Long>
+    ) {
+        if (toDeleteIds.isNotEmpty()) {
+            toDeleteIds.chunked(500).forEach { deleteGradesByIds(it) }
+        }
+        if (toUpdate.isNotEmpty()) {
+            updateGrades(toUpdate)
+        }
+        if (toInsert.isNotEmpty()) {
+            insertGrades(toInsert)
+        }
+    }
+
+    @Transaction
+    suspend fun applyEduSnapshotDiffAtomically(
+        coursesInsert: List<CourseEntity>,
+        coursesUpdate: List<CourseEntity>,
+        coursesDeleteIds: List<Long>,
+        gradesInsert: List<GradeEntity>,
+        gradesUpdate: List<GradeEntity>,
+        gradesDeleteIds: List<Long>
+    ) {
+        applyCoursesDiffAtomically(coursesInsert, coursesUpdate, coursesDeleteIds)
+        applyGradesDiffAtomically(gradesInsert, gradesUpdate, gradesDeleteIds)
     }
 
     // Grades

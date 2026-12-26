@@ -203,13 +203,26 @@ data class PingjiaoCourseItem(
     val courseName: String,
     val teacherName: String,
     val courseCategory: String,
-    val status: String, // "未评", "已评", "已提交"
-    val questionCount: Int = 10,
-    val filledMode: String? = null, // "全优 (100分)", "混合 (含1良好)"
-    val comment: String = ""
+    val status: String, // "未评", "未提交", "已保存", "已评", "已提交"
+    val questionCount: Int = 0,
+    val filledMode: String? = null,
+    val comment: String = "",
+    val jxbId: String = "",
+    val kchId: String = "",
+    val jghId: String = "",
+    val xsdm: String = "",
+    val pjmbmcbId: String = "",
+    val tjzt: String = "0",
+    val sfcjlrjs: String = "1"
 ) {
+    val isSubmitted: Boolean
+        get() = tjzt == "1" || status.contains("已提交")
+
+    val isSaved: Boolean
+        get() = !isSubmitted && (status.contains("保存") || status.contains("未提交") || status.contains("已评"))
+
     val isPending: Boolean
-        get() = status == "未评" || status == "未评完" || status == "未提交" || status == "保存"
+        get() = !isSubmitted
 }
 
 data class GradeStats(

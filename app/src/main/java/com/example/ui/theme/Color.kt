@@ -146,10 +146,10 @@ fun normalizeCourseNameForMatch(name: String): String {
     val nfc = Normalizer.normalize(name, Normalizer.Form.NFC)
     return nfc
         .replace(Regex("[★○●◇◆☆□■△▲·•]"), "")
-        .replace(Regex("[（(][^）)]*[）)]"), "")
-        .replace(Regex("[\\s\\-_—–:：,，.。/／\\\\]+"), "")
+        .replace(Regex("[（(【\\[][^）)】\\]]*[）)】\\]]"), "")
+        .replace(Regex("[\\s\\-_—–:：,，、.。/／\\\\]+"), "")
         .trim()
-        .lowercase()
+        .lowercase(java.util.Locale.ROOT)
 }
 
 /**

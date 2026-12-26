@@ -262,7 +262,7 @@ object SyncMerger {
     ): List<SyncCourseDTO> {
         val merged = LinkedHashMap<String, SyncCourseDTO>()
         for (item in local) {
-            val key = item.syncId
+            val key = item.syncId.trim().lowercase(java.util.Locale.ROOT)
             if (key.isBlank()) continue
             val existing = merged[key]
             if (existing == null || shouldPreferCourse(item, existing)) {
@@ -270,19 +270,88 @@ object SyncMerger {
             }
         }
         for (item in remote) {
-            val key = item.syncId
+            val key = item.syncId.trim().lowercase(java.util.Locale.ROOT)
             if (key.isBlank()) continue
             val existing = merged[key]
             if (existing == null || shouldPreferCourse(item, existing)) {
                 merged[key] = item
             }
         }
-        return merged.values
-            .filter { c ->
-                val del = c.deletedAtMillis
-                del == null || tombstoneCutoffMillis <= 0L || del >= tombstoneCutoffMillis
+        val lwwKept = merged.values.filter { c ->
+            val del = c.deletedAtMillis
+            del == null || tombstoneCutoffMillis <= 0L || del >= tombstoneCutoffMillis
+        }
+        return CourseDedupeUtils.dedupeManualCourseDtos(lwwKept)
+    }
+
+    /**
+     * Deduplicates active official (`edu_snapshot`) courses by `slotKey`.
+     * Losing duplicates are physically dropped (no tombstones).
+     */
+    fun dedupeOfficialCourses(courses: List<SyncCourseDTO>): List<SyncCourseDTO> =
+        CourseDedupeUtils.dedupeOfficialCourseDtos(courses)
+
+    /**
+     * Merges local and remote `edu_snapshot` payloads:
+     * 1. Per-semester `(year, term)` replacement using the winning snapshot as primary,
+     *    while preserving any other semesters that only exist in the secondary snapshot.
+     * 2. Empty-grades guard: if the primary snapshot has empty grades while the secondary
+     *    has grades, preserve the non-empty grades list.
+     * 3. Content deduplication of active official courses by `slotKey` (dropping losers, no tombstones).
+     */
+    fun mergeEduSnapshots(
+        local: SyncEduSnapshotPayload,
+        remote: SyncEduSnapshotPayload
+    ): SyncEduSnapshotPayload {
+        val remoteWins = shouldPreferSnapshot(
+            candidateUpdatedAtMillis = remote.updatedAtMillis,
+            candidateDeviceId = remote.updatedByDeviceId,
+            currentUpdatedAtMillis = local.updatedAtMillis,
+            currentDeviceId = local.updatedByDeviceId
+        )
+        val primary = if (remoteWins) remote else local
+        val secondary = if (remoteWins) local else remote
+
+        val primaryCourses = primary.courses.filter { it.deletedAtMillis == null }
+        val secondaryCourses = secondary.courses.filter { it.deletedAtMillis == null }
+        val primarySemesters = primaryCourses.map { it.year to it.term }.toSet()
+
+        val combinedCourses = ArrayList<SyncCourseDTO>(primaryCourses.size + secondaryCourses.size)
+        combinedCourses.addAll(primaryCourses)
+        for (c in secondaryCourses) {
+            if ((c.year to c.term) !in primarySemesters) {
+                combinedCourses.add(c)
             }
-            .sortedBy { it.syncId }
+        }
+        val dedupedCourses = dedupeOfficialCourses(combinedCourses)
+
+        val rawGrades = when {
+            primary.grades.isNotEmpty() -> primary.grades
+            secondary.grades.isNotEmpty() -> secondary.grades
+            else -> emptyList()
+        }
+        val dedupedGrades = LinkedHashMap<String, SyncGradeDTO>()
+        for (g in rawGrades) {
+            dedupedGrades[CourseDedupeUtils.gradeKey(g)] = g
+        }
+
+        return SyncEduSnapshotPayload(
+            schemaVersion = SyncScope.EDU_SNAPSHOT.schemaVersion,
+            updatedAtMillis = primary.updatedAtMillis,
+            updatedByDeviceId = primary.updatedByDeviceId,
+            courses = dedupedCourses,
+            grades = dedupedGrades.values.toList()
+        )
+    }
+
+    fun areEduSnapshotsEquivalent(a: SyncEduSnapshotPayload, b: SyncEduSnapshotPayload): Boolean {
+        if (a.courses.size != b.courses.size || a.grades.size != b.grades.size) return false
+        val coursesA = a.courses.sortedBy { CourseDedupeUtils.courseSlotKey(it) }
+        val coursesB = b.courses.sortedBy { CourseDedupeUtils.courseSlotKey(it) }
+        if (coursesA != coursesB) return false
+        val gradesA = a.grades.sortedBy { CourseDedupeUtils.gradeKey(it) }
+        val gradesB = b.grades.sortedBy { CourseDedupeUtils.gradeKey(it) }
+        return gradesA == gradesB
     }
 
     fun mergeReminders(
@@ -292,7 +361,7 @@ object SyncMerger {
     ): List<SyncReminderDTO> {
         val merged = LinkedHashMap<String, SyncReminderDTO>()
         for (item in local) {
-            val key = item.syncId
+            val key = item.syncId.trim().lowercase(java.util.Locale.ROOT)
             if (key.isBlank()) continue
             val existing = merged[key]
             if (existing == null || shouldPreferReminder(item, existing)) {
@@ -300,7 +369,7 @@ object SyncMerger {
             }
         }
         for (item in remote) {
-            val key = item.syncId
+            val key = item.syncId.trim().lowercase(java.util.Locale.ROOT)
             if (key.isBlank()) continue
             val existing = merged[key]
             if (existing == null || shouldPreferReminder(item, existing)) {
@@ -312,17 +381,19 @@ object SyncMerger {
                 val del = r.deletedAtMillis
                 del == null || tombstoneCutoffMillis <= 0L || del >= tombstoneCutoffMillis
             }
-            .sortedBy { it.syncId }
+            .sortedBy { it.syncId.lowercase(java.util.Locale.ROOT) }
     }
 
     fun areCoursesEquivalent(a: List<SyncCourseDTO>, b: List<SyncCourseDTO>): Boolean {
         if (a.size != b.size) return false
-        return a.sortedBy { it.syncId } == b.sortedBy { it.syncId }
+        return a.sortedBy { it.syncId.lowercase(java.util.Locale.ROOT) } ==
+            b.sortedBy { it.syncId.lowercase(java.util.Locale.ROOT) }
     }
 
     fun areRemindersEquivalent(a: List<SyncReminderDTO>, b: List<SyncReminderDTO>): Boolean {
         if (a.size != b.size) return false
-        return a.sortedBy { it.syncId } == b.sortedBy { it.syncId }
+        return a.sortedBy { it.syncId.lowercase(java.util.Locale.ROOT) } ==
+            b.sortedBy { it.syncId.lowercase(java.util.Locale.ROOT) }
     }
 }
 

@@ -24,6 +24,10 @@ import com.example.data.local.NetworkDetectMode
 import com.example.data.local.NetworkRoute
 import com.example.data.local.PendingScheduleImport
 import com.example.data.local.PingjiaoCourseItem
+import com.example.data.local.PingjiaoFillPreset
+import com.example.data.local.PingjiaoFormDetail
+import com.example.data.local.PingjiaoProtocolParser
+import com.example.data.local.PingjiaoStats
 import com.example.data.local.SemesterConfig
 import com.example.data.selection.ChosenCourseItem
 import com.example.data.selection.CourseSelectionJsonParser
@@ -316,14 +320,31 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
     private var grabberJob: Job? = null
     private var countdownJob: Job? = null
 
-    // 5. Pingjiao Teaching Evaluation State (ZERO mock data)
+    // 5. Pingjiao Teaching Evaluation State (Native Zhengfang N401605 AJAX, ZERO mock data)
     private val _pingjiaoCourses = MutableStateFlow<List<PingjiaoCourseItem>>(emptyList())
     val pingjiaoCourses: StateFlow<List<PingjiaoCourseItem>> = _pingjiaoCourses.asStateFlow()
+
+    private val _pingjiaoStats = MutableStateFlow(PingjiaoStats())
+    val pingjiaoStats: StateFlow<PingjiaoStats> = _pingjiaoStats.asStateFlow()
 
     private val _currentPingjiaoIndex = MutableStateFlow(0)
     val currentPingjiaoIndex: StateFlow<Int> = _currentPingjiaoIndex.asStateFlow()
 
-    private val _pingjiaoStatusMsg = MutableStateFlow("尚未拉取评教列表，请先登录教务后点击「拉取评教列表」")
+    private val _activePingjiaoForm = MutableStateFlow<PingjiaoFormDetail?>(null)
+    val activePingjiaoForm: StateFlow<PingjiaoFormDetail?> = _activePingjiaoForm.asStateFlow()
+
+    private val _isLoadingPingjiaoList = MutableStateFlow(false)
+    val isLoadingPingjiaoList: StateFlow<Boolean> = _isLoadingPingjiaoList.asStateFlow()
+
+    private val _isLoadingPingjiaoForm = MutableStateFlow(false)
+    val isLoadingPingjiaoForm: StateFlow<Boolean> = _isLoadingPingjiaoForm.asStateFlow()
+
+    private val _isSubmittingPingjiao = MutableStateFlow(false)
+    val isSubmittingPingjiao: StateFlow<Boolean> = _isSubmittingPingjiao.asStateFlow()
+
+    private var pingjiaoAdvanceAfterSubmit: Boolean = false
+
+    private val _pingjiaoStatusMsg = MutableStateFlow("进入后将自动拉取正方教务评教列表")
     val pingjiaoStatusMsg: StateFlow<String> = _pingjiaoStatusMsg.asStateFlow()
 
     // 6. Academic Progress (N105515), Official Transcript PDF (N558020), Empty Classrooms (N2155)
@@ -436,9 +457,11 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                     val parsed = repository.parseJwglxtScheduleJson(jsonStr, year, term)
                     val latestName = repository.getStudentName()
                     if (latestName.isNotBlank()) _studentName.value = latestName
-                    repository.replaceSemesterCourses(year, term, parsed)
-                    repository.touchEduSnapshotUpdated()
-                    markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+                    val changed = repository.replaceSemesterCourses(year, term, parsed)
+                    if (changed) {
+                        repository.touchEduSnapshotUpdated()
+                        markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+                    }
                     if (parsed.isNotEmpty() && (_selectedYear.value != year || _selectedTerm.value != term)) {
                         _selectedYear.value = year
                         _selectedTerm.value = term
@@ -471,9 +494,11 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
                     val latestName = repository.getStudentName()
                     if (latestName.isNotBlank()) _studentName.value = latestName
                     if (parsed.isNotEmpty()) {
-                        repository.replaceAllGrades(parsed)
-                        repository.touchEduSnapshotUpdated()
-                        markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+                        val changed = repository.replaceAllGrades(parsed)
+                        if (changed) {
+                            repository.touchEduSnapshotUpdated()
+                            markCloudScopeDirty(SyncScope.EDU_SNAPSHOT)
+                        }
                         syncedGradeCount = parsed.size
                         _sessionState.value = SessionState.LIVE_JWGLXT
                         updateSyncBanner()
@@ -697,29 +722,96 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
             }
         },
         onPingjiaoListFetched = { jsonStr ->
+            _isLoadingPingjiaoList.value = false
             try {
-                val parsed = repository.parsePingjiaoListJson(jsonStr)
+                val (parsed, stats) = PingjiaoProtocolParser.parseListAndStats(jsonStr)
                 _pingjiaoCourses.value = parsed
+                _pingjiaoStats.value = stats
                 _currentPingjiaoIndex.value = parsed.indexOfFirst { it.isPending }.coerceAtLeast(0)
                 val pending = parsed.count { it.isPending }
                 _pingjiaoStatusMsg.value = if (parsed.isEmpty()) {
                     "当前暂无待评教课程"
                 } else {
-                    "已同步 ${parsed.size} 门评教课程（$pending 门待评），点选课程即可自动填充"
+                    "已加载 ${parsed.size} 门评教课程（待评 $pending · 已提交 ${stats.submitted}）"
                 }
             } catch (e: Exception) {
                 _pingjiaoStatusMsg.value = "评教列表解析失败: ${e.message}"
             }
         },
         onPingjiaoFeedback = { statusMsg, filledCount ->
+            _isLoadingPingjiaoList.value = false
             _pingjiaoStatusMsg.value = statusMsg
             if (filledCount > 0) {
                 val list = _pingjiaoCourses.value.toMutableList()
                 val idx = _currentPingjiaoIndex.value
                 if (idx in list.indices) {
-                    list[idx] = list[idx].copy(status = "已评")
+                    list[idx] = list[idx].copy(status = "已保存")
                     _pingjiaoCourses.value = list
                 }
+            }
+        },
+        onPingjiaoFormFetched = { jsonStr ->
+            _isLoadingPingjiaoForm.value = false
+            try {
+                val curItem = _pingjiaoCourses.value.getOrNull(_currentPingjiaoIndex.value)
+                val detail = PingjiaoProtocolParser.parseFormDetail(jsonStr, curItem)
+                _activePingjiaoForm.value = detail
+                if (detail.warningMessage.isNotBlank()) {
+                    _pingjiaoStatusMsg.value = detail.warningMessage
+                } else {
+                    _pingjiaoStatusMsg.value = "已加载【${detail.courseName}】评价问卷（共 ${detail.questions.size} 题）"
+                }
+            } catch (e: Exception) {
+                _pingjiaoStatusMsg.value = "评教问卷解析失败: ${e.message}"
+            }
+        },
+        onPingjiaoActionResult = { jsonStr ->
+            _isSubmittingPingjiao.value = false
+            try {
+                val obj = JSONObject(jsonStr)
+                val courseId = obj.optString("courseId")
+                val isFinal = obj.optBoolean("isFinalSubmit", false)
+                val success = obj.optBoolean("success", false)
+                val message = obj.optString("message").ifBlank { if (success) "操作成功" else "操作未通过" }
+                _pingjiaoStatusMsg.value = message
+                if (success) {
+                    val updatedList = _pingjiaoCourses.value.map { c ->
+                        if (c.id == courseId) {
+                            c.copy(
+                                status = if (isFinal) "已提交" else "已保存",
+                                tjzt = if (isFinal) "1" else "0"
+                            )
+                        } else c
+                    }
+                    _pingjiaoCourses.value = updatedList
+                    _pingjiaoStats.value = PingjiaoStats(
+                        unrated = updatedList.count { !it.isSubmitted && !it.isSaved },
+                        saved = updatedList.count { it.isSaved },
+                        submitted = updatedList.count { it.isSubmitted }
+                    )
+                    if (isFinal) {
+                        _activePingjiaoForm.value = _activePingjiaoForm.value?.copy(isSubmitted = true)
+                    }
+                    showGlobalToast("ok", if (isFinal) "已提交评价：$message" else "已保存评价草稿")
+                    if (pingjiaoAdvanceAfterSubmit) {
+                        pingjiaoAdvanceAfterSubmit = false
+                        val curIdx = _currentPingjiaoIndex.value
+                        val nextIdx = (curIdx + 1 until updatedList.size).firstOrNull { updatedList[it].isPending }
+                            ?: updatedList.indices.firstOrNull { updatedList[it].isPending }
+                        if (nextIdx != null) {
+                            openPingjiaoDetail(nextIdx)
+                        } else {
+                            _activePingjiaoForm.value = null
+                            showGlobalToast("ok", "全部待评课程已完成")
+                        }
+                    }
+                } else {
+                    pingjiaoAdvanceAfterSubmit = false
+                    showGlobalToast("warn", message, 3600L)
+                }
+            } catch (e: Exception) {
+                pingjiaoAdvanceAfterSubmit = false
+                _pingjiaoStatusMsg.value = "评教提交结果解析失败: ${e.message}"
             }
         },
         onAcademicProgressFetched = { jsonStr ->
@@ -814,6 +906,14 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         webEngine.restoreSavedJwglxtBase(repository.getLastJwglxtBaseUrl())
         viewModelScope.launch(Dispatchers.IO) {
             try {
+                val dedupeResult = repository.runStartupCourseDedupe()
+                if (dedupeResult.manualDirty) {
+                    cloudSyncStore.setScopeDirty(SyncScope.MANUAL_COURSES, true)
+                }
+                if (dedupeResult.eduDirty) {
+                    repository.touchEduSnapshotUpdated()
+                    cloudSyncStore.setScopeDirty(SyncScope.EDU_SNAPSHOT, true)
+                }
                 repository.purgeExpiredTombstones(60)
             } catch (_: Exception) {
             }
@@ -868,9 +968,13 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             allGrades.collect { list ->
                 if (!_semTouched.value && list.isNotEmpty()) {
-                    val latestKey = list.maxByOrNull { it.semSort }?.semKey
-                    if (latestKey != null) {
-                        _selectedSemKeys.value = setOf(latestKey)
+                    val (curY, curT) = ScheduleAndExportUtils.getCurrentAcademicSemester()
+                    val curXqm = if (curT == 1) "3" else "12"
+                    val currentSemKey = "$curY|$curXqm"
+                    val preferredKey = list.firstOrNull { it.semKey == currentSemKey }?.semKey
+                        ?: list.maxByOrNull { it.semSort }?.semKey
+                    if (preferredKey != null) {
+                        _selectedSemKeys.value = setOf(preferredKey)
                     }
                 }
             }
@@ -2445,7 +2549,7 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
         _terminalLogs.value = emptyList()
     }
 
-    // --- Pingjiao Teaching Evaluation Handlers (100% Real DOM Execution) ---
+    // --- Pingjiao Teaching Evaluation Handlers (Native Zhengfang N401605 AJAX) ---
     fun fetchPingjiaoListFromJwglxt() {
         if (webEngine.detectedJwglxtBase.isNullOrBlank()) {
             _pingjiaoStatusMsg.value = "尚未登录正方教务，请先完成统一认证"
@@ -2453,58 +2557,111 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         _isWebViewAttached.value = true
+        _isLoadingPingjiaoList.value = true
         _pingjiaoStatusMsg.value = "正在从正方教务拉取评教课程列表…"
-        if (webEngine.currentLoadedUrl.lowercase().contains("/xspj")) {
-            webEngine.injectPingjiaoListExtractor()
+        val curUrl = webEngine.currentLoadedUrl.lowercase()
+        if (curUrl.contains("/jwglxt") && !curUrl.contains("login_slogin")) {
+            webEngine.fetchPingjiaoListAjax()
         } else {
             webEngine.openPingjiaoPage(_networkRoute.value)
         }
     }
 
-    fun selectPingjiaoCourse(index: Int) {
+    fun openPingjiaoInWebView() {
+        val base = webEngine.detectedJwglxtBase
+        if (!base.isNullOrBlank()) {
+            openAuthWebView(
+                targetUrl = "${base.trimEnd('/')}/xspjgl/xspj_cxXspjIndex.html?doType=details&gnmkdm=N401605&layout=default",
+                manualBrowse = true
+            )
+        } else {
+            openAuthWebView(_networkRoute.value.portalUrl, manualBrowse = true)
+        }
+    }
+
+    fun openPingjiaoDetail(index: Int) {
         val list = _pingjiaoCourses.value
-        if (index in list.indices) {
-            _currentPingjiaoIndex.value = index
-            val c = list[index]
-            webEngine.selectPingjiaoRowInWeb(c.id)
-            _pingjiaoStatusMsg.value = "已选中【${c.courseName}】(${c.teacherName})，正在加载教务评价项…"
+        if (index !in list.indices) return
+        _currentPingjiaoIndex.value = index
+        val item = list[index]
+        _isLoadingPingjiaoForm.value = true
+        _activePingjiaoForm.value = PingjiaoFormDetail(
+            courseId = item.id,
+            courseName = item.courseName,
+            teacherName = item.teacherName,
+            isSubmitted = item.isSubmitted
+        )
+        _pingjiaoStatusMsg.value = "正在加载【${item.courseName}】(${item.teacherName}) 评价问卷…"
+        if (item.jxbId.isNotBlank()) {
+            webEngine.fetchPingjiaoFormAjax(item)
+        } else {
+            webEngine.selectPingjiaoRowInWeb(item.id)
+            _isLoadingPingjiaoForm.value = false
         }
     }
 
-    fun fillPingjiaoExcellent() {
-        if (_pingjiaoCourses.value.isEmpty()) {
-            _pingjiaoStatusMsg.value = "请先拉取教务评教列表并选中一门课程"
+    fun closePingjiaoDetail() {
+        pingjiaoAdvanceAfterSubmit = false
+        _activePingjiaoForm.value = null
+    }
+
+    fun selectPingjiaoOption(questionIndex: Int, optionIndex: Int) {
+        val cur = _activePingjiaoForm.value ?: return
+        if (cur.isSubmitted) return
+        val updated = cur.questions.mapIndexed { idx, q ->
+            if (idx == questionIndex) q.copy(selectedOptionIndex = optionIndex) else q
+        }
+        _activePingjiaoForm.value = cur.copy(questions = updated)
+    }
+
+    fun updatePingjiaoComment(comment: String) {
+        val cur = _activePingjiaoForm.value ?: return
+        if (cur.isSubmitted) return
+        _activePingjiaoForm.value = cur.copy(comment = comment)
+    }
+
+    fun fillActivePingjiaoForm(preset: PingjiaoFillPreset) {
+        val cur = _activePingjiaoForm.value ?: return
+        if (cur.isSubmitted) return
+        val praise = ScheduleAndExportUtils.PRAISE_POOL.random()
+        val updated = PingjiaoProtocolParser.applyFillPreset(cur, preset, praise)
+        _activePingjiaoForm.value = updated
+        _pingjiaoStatusMsg.value = "已按「${preset.label}」填充（预估 ${PingjiaoProtocolParser.formatEstimatedScore(updated.estimatedScore)} 分）"
+    }
+
+    fun saveActivePingjiaoForm() {
+        val form = _activePingjiaoForm.value ?: return
+        val item = _pingjiaoCourses.value.getOrNull(_currentPingjiaoIndex.value) ?: return
+        if (!form.allQuestionsAnswered) {
+            showGlobalToast("warn", "请先完成所有客观评价项或点击「填充」")
             return
         }
-        val praise = ScheduleAndExportUtils.PRAISE_POOL.random()
-        webEngine.executeDomPingjiaoFill(mixMode = false, onlyText = false, praiseText = praise)
-        updateCurrentPingjiaoPreview("全优", praise)
+        pingjiaoAdvanceAfterSubmit = false
+        _isSubmittingPingjiao.value = true
+        webEngine.submitPingjiaoFormAjax(item, form, isFinalSubmit = false)
     }
 
-    fun fillPingjiaoMixed() {
-        if (_pingjiaoCourses.value.isEmpty()) {
-            _pingjiaoStatusMsg.value = "请先拉取教务评教列表并选中一门课程"
+    fun submitActivePingjiaoFormAndNext() {
+        val form = _activePingjiaoForm.value ?: return
+        val item = _pingjiaoCourses.value.getOrNull(_currentPingjiaoIndex.value) ?: return
+        if (!form.allQuestionsAnswered) {
+            showGlobalToast("warn", "请先完成所有客观评价项或点击「填充」")
             return
         }
-        val praise = ScheduleAndExportUtils.PRAISE_POOL.random()
-        webEngine.executeDomPingjiaoFill(mixMode = true, onlyText = false, praiseText = praise)
-        updateCurrentPingjiaoPreview("混合 (含1良好)", praise)
+        pingjiaoAdvanceAfterSubmit = true
+        _isSubmittingPingjiao.value = true
+        webEngine.submitPingjiaoFormAjax(item, form, isFinalSubmit = true)
     }
 
-    fun fillPingjiaoTextOnly() {
-        if (_pingjiaoCourses.value.isEmpty()) {
-            _pingjiaoStatusMsg.value = "请先拉取教务评教列表并选中一门课程"
-            return
-        }
-        val praise = ScheduleAndExportUtils.PRAISE_POOL.random()
-        webEngine.executeDomPingjiaoFill(mixMode = false, onlyText = true, praiseText = praise)
-        updateCurrentPingjiaoPreview(null, praise)
-    }
+    fun selectPingjiaoCourse(index: Int) = openPingjiaoDetail(index)
 
-    fun saveCurrentPingjiao() {
-        if (_pingjiaoCourses.value.isEmpty()) return
-        webEngine.clickPingjiaoSaveOrSubmit(isFinalSubmit = false)
-    }
+    fun fillPingjiaoExcellent() = fillActivePingjiaoForm(PingjiaoFillPreset.ALL_EXCELLENT)
+
+    fun fillPingjiaoMixed() = fillActivePingjiaoForm(PingjiaoFillPreset.ANTI_SAME_SCORE)
+
+    fun fillPingjiaoTextOnly() = fillActivePingjiaoForm(PingjiaoFillPreset.TEXT_ONLY)
+
+    fun saveCurrentPingjiao() = saveActivePingjiaoForm()
 
     fun jumpNextPendingPingjiao() {
         val list = _pingjiaoCourses.value
@@ -2517,22 +2674,9 @@ class EcutViewModel(application: Application) : AndroidViewModel(application) {
             ?: list.indices.firstOrNull { list[it].isPending }
 
         if (nextAfter != null) {
-            selectPingjiaoCourse(nextAfter)
+            openPingjiaoDetail(nextAfter)
         } else {
             _pingjiaoStatusMsg.value = "当前列表无更多待评课程"
-        }
-    }
-
-    private fun updateCurrentPingjiaoPreview(mode: String?, praise: String) {
-        val list = _pingjiaoCourses.value.toMutableList()
-        val idx = _currentPingjiaoIndex.value
-        if (idx in list.indices) {
-            val cur = list[idx]
-            list[idx] = cur.copy(
-                filledMode = mode ?: cur.filledMode,
-                comment = praise
-            )
-            _pingjiaoCourses.value = list
         }
     }
 
